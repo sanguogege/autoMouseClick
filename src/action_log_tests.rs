@@ -1,5 +1,14 @@
 use super::*;
-use crate::test_support::TempDir;
+use crate::test_support::{TempDir, wait_for_log_results};
+
+fn append_line(path: &Path, message: &str) -> io::Result<()> {
+    append_line_with_limit(path, message, MAX_LOG_BYTES)
+}
+
+fn append_line_with_limit(path: &Path, message: &str, limit: u64) -> io::Result<()> {
+    let line = format!("{} {message}\n", timestamp());
+    append_preformatted_with_limit(path, &line, limit)
+}
 
 #[test]
 fn timestamps_include_date_time_and_milliseconds() {
@@ -68,9 +77,8 @@ fn queued_lines_are_written_in_order_by_the_background_writer() {
     let log = ActionLog::new(path.clone());
     log.append("job started mode=left-click").unwrap();
     log.append("job finished completed=3").unwrap();
-    log.flush();
 
-    let results = log.take_results();
+    let results = wait_for_log_results(&log, 2);
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(Result::is_ok));
 
@@ -100,7 +108,7 @@ fn dropping_the_writer_drains_queued_lines_before_returning() {
 
 #[test]
 fn a_full_queue_is_rejected_without_blocking_the_caller() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let path = PathBuf::from("unused/actions.log");
     let (command_sender, _commands) = mpsc::sync_channel::<Command>(QUEUE_CAPACITY);
     let (_result_sender, results) = mpsc::channel();
@@ -131,7 +139,8 @@ fn a_queued_line_keeps_the_timestamp_from_when_it_was_queued() {
     log.append("job started mode=left-click").unwrap();
     // Give a writer that stamps lines late plenty of time to fall behind the event.
     std::thread::sleep(Duration::from_millis(80));
-    log.flush();
+    let results = wait_for_log_results(&log, 1);
+    assert!(results.iter().all(Result::is_ok));
     let after = timestamp();
 
     let text = fs::read_to_string(&path).unwrap();

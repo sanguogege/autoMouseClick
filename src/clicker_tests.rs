@@ -277,7 +277,7 @@ fn scheduled_wait_stops_when_cancelled() {
 
 #[test]
 fn normal_click_modes_need_a_positive_interval_and_count() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let config = ClickConfig::default();
     let mut task = ClickTask::from_config(&config).unwrap();
     assert!(task.validate().is_ok());
@@ -291,7 +291,7 @@ fn normal_click_modes_need_a_positive_interval_and_count() {
 
 #[test]
 fn an_incomplete_schedule_is_rejected_instead_of_starting_immediately() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let mut config = ClickConfig {
         trigger_date: Some(Date::new(2099, 1, 1).unwrap()),
         trigger_time: Some(Time::new(9, 30).unwrap()),
@@ -315,7 +315,7 @@ fn an_incomplete_schedule_is_rejected_instead_of_starting_immediately() {
 
 #[test]
 fn program_launch_requires_a_path() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let mut config = ClickConfig {
         script_mode: ScriptMode::LaunchProgram,
         ..ClickConfig::default()
@@ -330,7 +330,7 @@ fn program_launch_requires_a_path() {
 
 #[test]
 fn custom_scripts_need_a_path_and_a_parsed_script() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let mut config = ClickConfig {
         script_mode: ScriptMode::Custom,
         ..ClickConfig::default()
@@ -503,7 +503,7 @@ fn cancellation_before_start_dispatches_no_action_in_any_mode() {
 
 #[test]
 fn a_failed_click_release_is_retried_and_leaves_no_button_held() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let (sender, cancel) = mpsc::channel::<()>();
     let backend = FakeBackend {
         fail_releases_remaining: Cell::new(1),
@@ -524,7 +524,7 @@ fn a_failed_click_release_is_retried_and_leaves_no_button_held() {
 
 #[test]
 fn a_script_click_with_a_failed_release_is_cleaned_up_and_reported() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let backend = FakeBackend {
         fail_releases_remaining: Cell::new(1),
         ..FakeBackend::default()

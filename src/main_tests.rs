@@ -31,6 +31,16 @@ fn stopped_report(mode: ScriptMode, completed: u64) -> JobReport {
     report
 }
 
+fn drain_log_results_after_writes(app: &mut AutoMouseClick, expected: usize) {
+    let results = crate::test_support::wait_for_log_results(&app.action_log, expected);
+    for result in results {
+        match result {
+            Ok(()) => app.log_error = None,
+            Err(detail) => app.report_log_error(detail),
+        }
+    }
+}
+
 #[test]
 fn exiting_while_recording_keeps_the_last_confirmed_hotkey() {
     let dir = TempDir::new("recording");
@@ -56,7 +66,7 @@ fn exiting_while_recording_keeps_the_last_confirmed_hotkey() {
 
 #[test]
 fn failed_saves_are_reported_and_retried_when_settings_change() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("save-retry");
     let good_path = dir.join("settings.ini");
     let bad_path = dir.join("save-fail-dir");
@@ -107,7 +117,7 @@ fn failed_saves_are_reported_and_retried_when_settings_change() {
 
 #[test]
 fn trigger_changes_do_not_save_and_first_launch_does_not_write_defaults() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("trigger-save");
     let good_path = dir.join("settings.ini");
     let bad_path = dir.join("save-fail-dir");
@@ -139,7 +149,7 @@ fn trigger_changes_do_not_save_and_first_launch_does_not_write_defaults() {
 
 #[test]
 fn a_failed_save_is_retried_after_reverting_and_changing_back() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("save-revert-retry");
     let good_path = dir.join("settings.ini");
     let bad_path = dir.join("bad");
@@ -173,7 +183,7 @@ fn a_failed_save_is_retried_after_reverting_and_changing_back() {
 
 #[test]
 fn a_failed_save_retries_after_the_backoff_without_another_edit() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("save-auto-retry");
     let bad_path = dir.join("bad");
     fs::create_dir_all(&bad_path).unwrap();
@@ -285,7 +295,7 @@ fn job_start_lines_include_the_mode_specific_settings() {
 
 #[test]
 fn completed_and_stopped_jobs_are_logged_and_notified() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("job-log");
     let path = dir.join("actions.log");
     let mut app = app(ClickConfig {
@@ -320,8 +330,7 @@ fn completed_and_stopped_jobs_are_logged_and_notified() {
     );
     assert!(!app.job_logging);
 
-    app.action_log.flush();
-    app.drain_log_results();
+    drain_log_results_after_writes(&mut app, 3);
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.contains("job started mode=left-click interval_ms="));
     assert!(text.contains("job finished completed=3"));
@@ -330,7 +339,7 @@ fn completed_and_stopped_jobs_are_logged_and_notified() {
 
 #[test]
 fn job_notices_use_wording_that_matches_the_mode() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let mut app = app(ClickConfig::default());
 
     app.handle_report(report(ScriptMode::Custom, 4));
@@ -381,7 +390,7 @@ fn job_notices_use_wording_that_matches_the_mode() {
 
 #[test]
 fn repeated_task_result_notices_are_kept_but_errors_are_deduplicated() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let mut app = app(ClickConfig::default());
     app.notify_kind(notification::NotificationKind::Success, "Done");
     app.notify_kind(notification::NotificationKind::Success, "Done");
@@ -400,7 +409,7 @@ fn repeated_task_result_notices_are_kept_but_errors_are_deduplicated() {
 
 #[test]
 fn a_stopped_job_with_a_release_error_logs_both_outcomes() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("job-stopped-error");
     let path = dir.join("actions.log");
     let mut app = app(ClickConfig::default());
@@ -420,15 +429,14 @@ fn a_stopped_job_with_a_release_error_logs_both_outcomes() {
         Some(notification::NotificationKind::Error)
     );
 
-    app.action_log.flush();
-    app.drain_log_results();
+    drain_log_results_after_writes(&mut app, 1);
     let text = fs::read_to_string(&path).unwrap();
     assert!(text.contains("job stopped completed=0 error=\"release failed\""));
 }
 
 #[test]
 fn exiting_with_a_running_job_logs_that_it_stopped() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("job-exit-log");
     let path = dir.join("actions.log");
     let mut app = app(ClickConfig::default());
@@ -443,8 +451,7 @@ fn exiting_with_a_running_job_logs_that_it_stopped() {
     app.job_logging = true;
 
     app.finish_active_job();
-    app.action_log.flush();
-    app.drain_log_results();
+    drain_log_results_after_writes(&mut app, 1);
 
     assert!(!app.automation.is_active());
     assert_eq!(
@@ -461,7 +468,7 @@ fn exiting_with_a_running_job_logs_that_it_stopped() {
 
 #[test]
 fn a_log_write_failure_is_reported_once() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("bad-log");
     let blocking_file = dir.join("not-a-directory");
     fs::write(&blocking_file, "x").unwrap();
@@ -471,8 +478,7 @@ fn a_log_write_failure_is_reported_once() {
 
     app.log_line("first line");
     app.log_line("second line");
-    app.action_log.flush();
-    app.drain_log_results();
+    drain_log_results_after_writes(&mut app, 2);
     assert_eq!(
         app.notices.len(),
         1,

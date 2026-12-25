@@ -85,7 +85,7 @@ fn stopping_an_active_listener_discards_queued_presses() {
 #[cfg(windows)]
 #[test]
 fn a_stalled_listener_blocks_rebinding_its_combination_until_it_exits() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let stalled = combo(true, true, true, 0x86); // F23
     let mut service = HotkeyService::new(Waker::new(|| {}));
     let running = Arc::new(AtomicBool::new(true));
@@ -105,7 +105,7 @@ fn a_stalled_listener_blocks_rebinding_its_combination_until_it_exits() {
 #[cfg(windows)]
 #[test]
 fn a_stalled_combination_does_not_tear_down_the_working_hotkey() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let working = combo(true, false, false, 0x4B);
     let stalled = combo(true, true, true, 0x86); // F23
     let (release_sender, release_receiver) = mpsc::channel::<()>();
@@ -199,7 +199,7 @@ fn a_listener_guard_unregisters_a_real_hotkey_when_dropped() {
 #[cfg(windows)]
 #[test]
 fn a_stalled_recording_combination_restores_the_suspended_key() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let previous = combo(true, true, true, 0x84); // F21
     let stalled = combo(true, true, true, 0x85); // F22
     let mut service = HotkeyService::new(Waker::new(|| {}));

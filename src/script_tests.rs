@@ -59,7 +59,7 @@ fn parses_the_whole_command_set_and_nested_repeats() {
 
 #[test]
 fn blank_and_comment_only_scripts_are_rejected() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     assert_eq!(
         Script::parse(" \n# only a comment\n\r\n").unwrap_err(),
         "the script has no commands"
@@ -69,7 +69,7 @@ fn blank_and_comment_only_scripts_are_rejected() {
 
 #[test]
 fn errors_name_the_offending_line() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     assert_eq!(
         Script::parse("left_click\njump 5").unwrap_err(),
         "line 2: unknown command \"jump\" (expected delay, move, left_click, right_click, \
@@ -99,7 +99,7 @@ fn errors_name_the_offending_line() {
 
 #[test]
 fn repeat_blocks_must_be_well_formed() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     assert_eq!(
         Script::parse("repeat 2\nleft_click").unwrap_err(),
         "line 1: repeat is missing its matching end"
@@ -124,7 +124,7 @@ fn repeat_blocks_must_be_well_formed() {
 
 #[test]
 fn nesting_depth_is_limited() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let mut source = String::new();
     for _ in 0..=MAX_REPEAT_DEPTH {
         source.push_str("repeat 1\n");
@@ -161,7 +161,7 @@ fn command_names_are_case_insensitive() {
 
 #[test]
 fn button_state_errors_are_rejected_before_execution() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     for (source, expected) in [
         (
             "left_down\nleft_down",
@@ -204,7 +204,7 @@ fn button_state_errors_are_rejected_before_execution() {
 
 #[test]
 fn button_state_validation_accepts_matched_and_nested_repeats() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     for source in [
         "left_down\nleft_up",
         "left_down\nright_down\nright_up\nleft_up",
@@ -225,7 +225,7 @@ fn bundled_example_scripts_parse() {
 
 #[test]
 fn load_reports_missing_files_in_readable_language() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("script-missing");
     let path = dir.join("does-not-exist.msck");
     let error = Script::load(path.to_str().unwrap()).unwrap_err();
@@ -234,7 +234,7 @@ fn load_reports_missing_files_in_readable_language() {
 
 #[test]
 fn load_reads_utf8_files_and_prefixes_parse_errors_with_the_path() {
-    let _language = crate::i18n::test_support::english();
+    let _language = crate::test_support::english();
     let dir = TempDir::new("script-load");
     let valid = dir.join("valid.msck");
     fs::write(&valid, "left_click\n").unwrap();

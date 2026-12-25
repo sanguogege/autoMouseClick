@@ -35,30 +35,5 @@ pub(crate) fn is_chinese() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) mod test_support {
-    use std::sync::{Mutex, MutexGuard};
-
-    use super::*;
-
-    static LANGUAGE_LOCK: Mutex<()> = Mutex::new(());
-
-    /// Serializes tests that format localized text and pins the active language for their
-    /// whole run, restoring a fresh catalog each time.
-    pub(crate) struct LanguageGuard {
-        _guard: MutexGuard<'static, ()>,
-    }
-
-    pub(crate) fn set(tag: &str) -> LanguageGuard {
-        let guard = LANGUAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        translations().install();
-        cpui::i18n::set_language(tag);
-        LanguageGuard { _guard: guard }
-    }
-
-    pub(crate) fn english() -> LanguageGuard {
-        set(EN_US)
-    }
-}
-#[cfg(test)]
 #[path = "i18n_tests.rs"]
 mod tests;

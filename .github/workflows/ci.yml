@@ -2,10 +2,71 @@ name: CI
 
 on:
   push:
+    paths:
+      - Cargo.toml
   pull_request:
+    paths:
+      - Cargo.toml
 
 jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.version.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: version
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+
+          version_from() {
+            grep -m1 -E '^[[:space:]]*version[[:space:]]*=' "$1" \
+              | sed -E 's/^[^"]*"([^"]+)".*/\1/'
+          }
+
+          current=$(version_from Cargo.toml)
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE"
+          else
+            base="$PUSH_BEFORE"
+          fi
+
+          old=""
+          if [ -n "$base" ] \
+            && [ "$base" != "0000000000000000000000000000000000000000" ] \
+            && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            old=$(git show "${base}:Cargo.toml" \
+              | grep -m1 -E '^[[:space:]]*version[[:space:]]*=' \
+              | sed -E 's/^[^"]*"([^"]+)".*/\1/' || true)
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            old=$(git show "HEAD^:Cargo.toml" \
+              | grep -m1 -E '^[[:space:]]*version[[:space:]]*=' \
+              | sed -E 's/^[^"]*"([^"]+)".*/\1/' || true)
+          fi
+
+          if [ -z "$old" ] && [ -n "$current" ]; then
+            changed=true
+          elif [ "$current" != "$old" ]; then
+            changed=true
+          else
+            changed=false
+          fi
+
+          echo "previous version: '${old}'"
+          echo "current version:  '${current}'"
+          echo "changed=${changed}" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: version
+    if: needs.version.outputs.changed == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -17,6 +78,8 @@ jobs:
       - run: cargo test --locked
 
   msrv:
+    needs: version
+    if: needs.version.outputs.changed == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

@@ -57,7 +57,7 @@ fn default_trigger_is_the_launch_time() {
 
 #[test]
 fn start_button_follows_the_selected_hotkey() {
-    let _language = crate::i18n::test_support::set("zh-CN");
+    let _language = crate::test_support::set("zh-CN");
 
     let mut config = ClickConfig::default();
     assert_eq!(config.start_button_label_when(true), "开始 (F1)");
