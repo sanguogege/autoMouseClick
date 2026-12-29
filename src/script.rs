@@ -6,11 +6,13 @@
 //! a script is read and fully validated before a job starts, and the worker only executes the
 //! parsed [`Step`] tree.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::time::Duration;
 
 use cpui::t;
 
+use crate::keyboard_input::{Key, parse_key};
 use crate::mouse_input::{MouseButton, WHEEL_DELTA};
 
 /// Refuse to load a script larger than this. A script is a short list of commands, not a data
@@ -33,24 +35,31 @@ pub enum Step {
     Click(MouseButton),
     Press(MouseButton),
     Release(MouseButton),
+    KeyPress(Key),
+    KeyDown(Key),
+    KeyUp(Key),
     Scroll { up: bool, notches: u32 },
-    Repeat { times: u32, body: Vec<Step> },
+    Repeat { times: u32, body: Vec<Node> },
 }
 
-/// Source line of one step and, for a `repeat`, the lines of the steps in its body. Kept beside
-/// the executable tree so the tree stays cheap to walk during a job while validation can still
-/// name the exact command that broke a button-state rule.
+/// One executable step with its 1-based source line, so validation can name the exact command
+/// that broke an input-state rule without keeping a second parallel tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct StepLine {
-    line: usize,
-    children: Vec<StepLine>,
+pub struct Node {
+    pub step: Step,
+    pub line: usize,
+}
+
+impl Node {
+    pub const fn new(step: Step, line: usize) -> Self {
+        Self { step, line }
+    }
 }
 
 /// A parsed script. The parser guarantees at least one top-level step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Script {
-    steps: Vec<Step>,
-    lines: Vec<StepLine>,
+    steps: Vec<Node>,
 }
 
 impl Script {
@@ -59,7 +68,6 @@ impl Script {
         // A BOM is common in files saved by Windows editors and is not part of the first command.
         let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         let mut root = Vec::new();
-        let mut root_lines = Vec::new();
         let mut open_repeats: Vec<Frame> = Vec::new();
         let mut node_count = 0usize;
 
@@ -105,7 +113,6 @@ impl Script {
                     times,
                     line: line_number,
                     steps: Vec::new(),
-                    lines: Vec::new(),
                 });
                 continue;
             }
@@ -126,16 +133,14 @@ impl Script {
                 }
                 add_step(
                     &mut root,
-                    &mut root_lines,
                     &mut open_repeats,
-                    Step::Repeat {
-                        times: frame.times,
-                        body: frame.steps,
-                    },
-                    StepLine {
-                        line: frame.line,
-                        children: frame.lines,
-                    },
+                    Node::new(
+                        Step::Repeat {
+                            times: frame.times,
+                            body: frame.steps,
+                        },
+                        frame.line,
+                    ),
                     &mut node_count,
                     line_number,
                 )?;
@@ -145,13 +150,8 @@ impl Script {
             let step = parse_command(command, tokens, supplied, line_number)?;
             add_step(
                 &mut root,
-                &mut root_lines,
                 &mut open_repeats,
-                step,
-                StepLine {
-                    line: line_number,
-                    children: Vec::new(),
-                },
+                Node::new(step, line_number),
                 &mut node_count,
                 line_number,
             )?;
@@ -166,10 +166,7 @@ impl Script {
         if root.is_empty() {
             return Err(t!("script-no-commands").to_string());
         }
-        Ok(Self {
-            steps: root,
-            lines: root_lines,
-        })
+        Ok(Self { steps: root })
     }
 
     /// Reads and parses a script file. The returned message is suitable for the UI toast.
@@ -206,23 +203,44 @@ impl Script {
             .map_err(|error| t!("script-with-path", path = path, error = error).to_string())
     }
 
-    pub fn steps(&self) -> &[Step] {
+    pub fn steps(&self) -> &[Node] {
         &self.steps
     }
 
-    /// Checks button down/up state through every command, including all repeated iterations, so
-    /// a state error is reported before any input is injected. Only four held-button states are
-    /// possible; once a repeat revisits one, all later iterations follow the same safe cycle.
-    pub fn validate_button_state(&self) -> Result<(), String> {
-        let mut state = ButtonState::default();
-        let mut pressed_at: [Option<usize>; 2] = [None; 2];
-        validate_steps(&self.steps, &self.lines, &mut state, &mut pressed_at)?;
-        if state.any() {
-            // Point at the earliest press that was never released.
-            let line = pressed_at.into_iter().flatten().min().unwrap_or(1);
-            Err(line_error(line, t!("error-script-ends-held").to_string()))
-        } else {
-            Ok(())
+    /// Checks mouse and keyboard down/up state through every command, including repeated
+    /// iterations, so a state error is reported before any input is injected. A repeat is
+    /// deterministic over the held-input state, so once a state repeats, all later iterations
+    /// follow the same safe cycle.
+    pub fn validate_input_state(&self) -> Result<(), String> {
+        let mut tracker = InputTracker::default();
+        validate_steps(&self.steps, &mut tracker)?;
+        let button_line = tracker.pressed_buttons_at.into_iter().flatten().min();
+        let key_line = tracker
+            .keys
+            .held()
+            .filter_map(|key| tracker.pressed_keys_at.get(&key).copied())
+            .min();
+        let buttons = tracker.buttons.any();
+        let keys = tracker.keys.any();
+        let key_names = tracker.keys.key_names();
+        match (buttons, keys) {
+            (false, false) => Ok(()),
+            (true, false) => Err(line_error(
+                button_line.unwrap_or(1),
+                t!("error-script-ends-held").to_string(),
+            )),
+            (false, true) => Err(line_error(
+                key_line.unwrap_or(1),
+                t!("error-script-ends-held-key", keys = key_names).to_string(),
+            )),
+            (true, true) => {
+                // Point at the earliest press that was never released.
+                let line = button_line.into_iter().chain(key_line).min().unwrap_or(1);
+                Err(line_error(
+                    line,
+                    t!("error-script-ends-held-both", keys = key_names).to_string(),
+                ))
+            }
         }
     }
 }
@@ -231,7 +249,7 @@ impl Script {
 /// `HeldButtons` driver use these transitions, so their rules and error messages cannot drift
 /// apart. The methods only describe the state; the caller performs the real OS input and keeps
 /// this value only once that input succeeded.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct ButtonState(u8);
 
 impl ButtonState {
@@ -247,10 +265,6 @@ impl ButtonState {
 
     pub(crate) const fn is_held(self, button: MouseButton) -> bool {
         self.0 & Self::bit(button) != 0
-    }
-
-    const fn bits(self) -> u8 {
-        self.0
     }
 
     fn set(&mut self, button: MouseButton, held: bool) {
@@ -304,6 +318,77 @@ impl ButtonState {
     }
 }
 
+/// The logical state of the keys held by a script. It follows the same transition rules as
+/// [`ButtonState`] so pre-validation and the live `HeldKeys` driver cannot drift apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct KeyState {
+    /// Keys in press order, so cleanup releases the most recently pressed key first and
+    /// messages list keys in the order they were pressed.
+    held: Vec<Key>,
+}
+
+impl KeyState {
+    pub(crate) fn is_held(&self, key: Key) -> bool {
+        self.held.contains(&key)
+    }
+
+    pub(crate) fn any(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    pub(crate) fn held(&self) -> impl Iterator<Item = Key> + '_ {
+        self.held.iter().copied()
+    }
+
+    pub(crate) fn key_names(&self) -> String {
+        self.held
+            .iter()
+            .map(|key| key.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub(crate) fn after_press(mut self, key: Key) -> Result<Self, String> {
+        if self.is_held(key) {
+            return Err(t!(
+                "error-key-press-already-held",
+                down = "key_down",
+                key = key.name()
+            )
+            .to_string());
+        }
+        self.held.push(key);
+        Ok(self)
+    }
+
+    pub(crate) fn after_release(mut self, key: Key) -> Result<Self, String> {
+        let Some(index) = self.held.iter().position(|held| *held == key) else {
+            return Err(t!(
+                "error-key-release-without-press",
+                up = "key_up",
+                down = "key_down",
+                key = key.name()
+            )
+            .to_string());
+        };
+        self.held.remove(index);
+        Ok(self)
+    }
+
+    pub(crate) fn check_tap(&self, key: Key) -> Result<(), String> {
+        if self.is_held(key) {
+            return Err(t!(
+                "error-key-tap-while-held",
+                press = "key_press",
+                key = key.name(),
+                up = "key_up"
+            )
+            .to_string());
+        }
+        Ok(())
+    }
+}
+
 const fn button_index(button: MouseButton) -> usize {
     match button {
         MouseButton::Left => 0,
@@ -311,52 +396,79 @@ const fn button_index(button: MouseButton) -> usize {
     }
 }
 
-fn validate_steps(
-    steps: &[Step],
-    lines: &[StepLine],
-    state: &mut ButtonState,
-    pressed_at: &mut [Option<usize>; 2],
-) -> Result<(), String> {
-    debug_assert_eq!(steps.len(), lines.len());
-    for (step, source) in steps.iter().zip(lines) {
-        let line = source.line;
-        match step {
+#[derive(Default)]
+struct InputTracker {
+    buttons: ButtonState,
+    keys: KeyState,
+    pressed_buttons_at: [Option<usize>; 2],
+    pressed_keys_at: BTreeMap<Key, usize>,
+}
+
+fn validate_steps(steps: &[Node], tracker: &mut InputTracker) -> Result<(), String> {
+    for node in steps {
+        let line = node.line;
+        match &node.step {
             Step::Delay(_) | Step::MoveTo { .. } | Step::Scroll { .. } => {}
             Step::Click(button) => {
-                state
+                tracker
+                    .buttons
                     .check_click(*button)
                     .map_err(|error| line_error(line, error))?;
             }
             Step::Press(button) => {
-                *state = (*state)
+                tracker.buttons = tracker
+                    .buttons
                     .after_press(*button)
                     .map_err(|error| line_error(line, error))?;
-                pressed_at[button_index(*button)] = Some(line);
+                tracker.pressed_buttons_at[button_index(*button)] = Some(line);
             }
             Step::Release(button) => {
-                *state = (*state)
+                tracker.buttons = tracker
+                    .buttons
                     .after_release(*button)
                     .map_err(|error| line_error(line, error))?;
-                pressed_at[button_index(*button)] = None;
+                tracker.pressed_buttons_at[button_index(*button)] = None;
+            }
+            Step::KeyPress(key) => {
+                tracker
+                    .keys
+                    .check_tap(*key)
+                    .map_err(|error| line_error(line, error))?;
+            }
+            Step::KeyDown(key) => {
+                tracker.keys = tracker
+                    .keys
+                    .clone()
+                    .after_press(*key)
+                    .map_err(|error| line_error(line, error))?;
+                tracker.pressed_keys_at.insert(*key, line);
+            }
+            Step::KeyUp(key) => {
+                tracker.keys = tracker
+                    .keys
+                    .clone()
+                    .after_release(*key)
+                    .map_err(|error| line_error(line, error))?;
+                tracker.pressed_keys_at.remove(key);
             }
             Step::Repeat { times, body } => {
-                // Each iteration is a deterministic transition over at most four states. Once a
-                // state repeats, skip whole cycles, then simulate the remainder so the state left
-                // for the commands after this repeat is exact.
-                let mut first_seen: [Option<u32>; 4] = [None; 4];
+                // Each iteration is deterministic over the held-input state. Once a state
+                // repeats, skip whole cycles, then simulate the remainder so the state left for
+                // the commands after this repeat is exact.
+                let mut seen = BTreeMap::new();
                 let mut iteration = 0u32;
                 while iteration < *times {
-                    let index = usize::from(state.bits());
-                    if let Some(first) = first_seen[index] {
-                        let cycle = (iteration - first) as usize;
-                        let remaining = ((*times - iteration) as usize) % cycle;
+                    let snapshot = (tracker.buttons, tracker.keys.clone());
+                    if let Some(first) = seen.get(&snapshot).copied() {
+                        let cycle = iteration - first;
+                        let remaining = (*times - iteration) % cycle;
                         for _ in 0..remaining {
-                            validate_steps(body, &source.children, state, pressed_at)?;
+                            validate_steps(body, tracker)?;
                         }
                         break;
                     }
-                    first_seen[index] = Some(iteration);
-                    validate_steps(body, &source.children, state, pressed_at)?;
+                    seen.insert(snapshot, iteration);
+                    validate_steps(body, tracker)?;
                     iteration += 1;
                 }
             }
@@ -383,8 +495,7 @@ struct Frame {
     times: u32,
     /// Line of the `repeat` command, used when this block is left unclosed.
     line: usize,
-    steps: Vec<Step>,
-    lines: Vec<StepLine>,
+    steps: Vec<Node>,
 }
 
 fn parse_command(
@@ -454,6 +565,22 @@ fn parse_command(
             supplied,
             Step::Release(MouseButton::Right),
         ),
+        "key_down" | "key_up" | "key_press" => {
+            expect_token_count(command_token, line_number, supplied, 1)?;
+            let token = args.next().expect("arity checked");
+            let key = parse_key(token).ok_or_else(|| {
+                line_error(
+                    line_number,
+                    t!("script-unknown-key", key = token).to_string(),
+                )
+            })?;
+            Ok(match command.as_str() {
+                "key_down" => Step::KeyDown(key),
+                "key_up" => Step::KeyUp(key),
+                "key_press" => Step::KeyPress(key),
+                _ => unreachable!("matched key command"),
+            })
+        }
         "scroll_up" | "scroll_down" => {
             expect_token_count(command_token, line_number, supplied, 1)?;
             let notches = parse_number::<u32>(
@@ -488,11 +615,9 @@ fn parse_command(
 }
 
 fn add_step(
-    root: &mut Vec<Step>,
-    root_lines: &mut Vec<StepLine>,
+    root: &mut Vec<Node>,
     open_repeats: &mut [Frame],
-    step: Step,
-    source: StepLine,
+    node: Node,
     node_count: &mut usize,
     line_number: usize,
 ) -> Result<(), String> {
@@ -504,11 +629,9 @@ fn add_step(
         ));
     }
     if let Some(frame) = open_repeats.last_mut() {
-        frame.steps.push(step);
-        frame.lines.push(source);
+        frame.steps.push(node);
     } else {
-        root.push(step);
-        root_lines.push(source);
+        root.push(node);
     }
     Ok(())
 }

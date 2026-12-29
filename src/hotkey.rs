@@ -13,14 +13,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::JoinHandle;
 
 use cpui::{Waker, t};
 
 use crate::config::KeyCombo;
-use crate::threading::STOP_TIMEOUT;
 #[cfg(windows)]
 use crate::threading::{MessageLoopExit, START_TIMEOUT, create_thread_queue, run_message_loop};
+use crate::threading::{STOP_TIMEOUT, WorkerThread};
 
 pub struct HotkeyService {
     requested: Option<KeyCombo>,
@@ -37,12 +36,7 @@ pub struct HotkeyService {
 
 struct Active {
     combo: KeyCombo,
-    #[cfg(windows)]
-    thread_id: u32,
-    thread: Option<JoinHandle<()>>,
-    /// Cleared by the listener after it unregisters and just before it exits. The flag lets the
-    /// UI notice an unexpected exit immediately, without waiting for the OS thread to finish.
-    running: Arc<AtomicBool>,
+    worker: WorkerThread,
     /// This listener's own queue; replacing the listener also disconnects the old queue so a
     /// detached listener cannot deliver a late press to the new selection.
     presses: Receiver<()>,
@@ -57,11 +51,7 @@ impl Active {
     /// The listener owns the registration on its own thread and unregisters it before leaving.
     /// A finished thread therefore means the key is no longer registered.
     fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
-            && self
-                .thread
-                .as_ref()
-                .is_some_and(|thread| !thread.is_finished())
+        self.worker.is_running()
     }
 }
 
@@ -205,26 +195,18 @@ impl HotkeyService {
 
     fn stop_active(&mut self) {
         if let Some(mut active) = self.active.take() {
-            #[cfg(windows)]
-            if active.is_running()
-                && let Err(error) =
-                    crate::threading::post_thread_message(active.thread_id, STOP_MESSAGE)
+            active.worker.request_stop(STOP_MESSAGE, "hotkey listener");
+            if active
+                .worker
+                .join_or_detach(STOP_TIMEOUT, "hotkey listener")
             {
-                eprintln!("Could not ask the hotkey listener to stop: {error}");
-            }
-            let timed_out = active
-                .thread
-                .take()
-                .is_some_and(|thread| !crate::threading::join_with_timeout(thread, STOP_TIMEOUT));
-            if timed_out {
                 // Never block the UI forever on a listener that failed to shut down; it is
                 // detached and will unregister its key whenever it finally exits. Remember its
                 // combination while it may still own the registration so it is not rebound.
-                eprintln!("The hotkey listener did not stop within {STOP_TIMEOUT:?}; detaching it");
-                if active.running.load(Ordering::Acquire) {
+                if active.worker.running.load(Ordering::Acquire) {
                     self.stalled.push(StalledListener {
                         combo: active.combo,
-                        running: Arc::clone(&active.running),
+                        running: Arc::clone(&active.worker.running),
                     });
                 }
             }
@@ -318,9 +300,11 @@ fn spawn_listener(combo: KeyCombo, waker: Waker) -> Result<Active, String> {
     })?;
     Ok(Active {
         combo,
-        thread_id,
-        thread: Some(thread),
-        running,
+        worker: WorkerThread {
+            thread_id,
+            running,
+            thread: Some(thread),
+        },
         presses,
     })
 }
@@ -375,12 +359,20 @@ fn listener(
         unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, u32::from(combo.virtual_key)) };
     if let Err(error) = registered {
         guard.notify = false;
-        let _ = ready.send(Err(t!(
-            "error-hotkey-register",
-            combo = combo.to_string(),
-            detail = error.to_string()
-        )
-        .to_string()));
+        let message = if error.code()
+            == windows::core::HRESULT::from_win32(
+                windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED.0,
+            ) {
+            t!("error-hotkey-occupied", combo = combo.to_string()).to_string()
+        } else {
+            t!(
+                "error-hotkey-register",
+                combo = combo.to_string(),
+                detail = error.to_string()
+            )
+            .to_string()
+        };
+        let _ = ready.send(Err(message));
         return;
     }
     guard.registered = true;

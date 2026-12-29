@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       changed: ${{ steps.version.outputs.changed }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -63,6 +64,7 @@ jobs:
           echo "previous version: '${old}'"
           echo "current version:  '${current}'"
           echo "changed=${changed}" >> "$GITHUB_OUTPUT"
+          echo "version=${current}" >> "$GITHUB_OUTPUT"
 
   check:
     needs: version
@@ -85,3 +87,46 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.89.0
       - run: cargo test --locked
+
+  release:
+    needs: [version, check, msrv]
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      needs.version.outputs.changed == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package release archive
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dist = "dist"
+          $stage = Join-Path $dist "autoMouseClick"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/release/autoMouseClick.exe" $stage
+          Copy-Item "README.md" $stage
+          Copy-Item -Path "scripts" -Destination $stage -Recurse
+          $archive = Join-Path $dist "autoMouseClick-v$env:VERSION-windows-x64.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path $archive -Leaf)" |
+            Set-Content -Path "$archive.sha256" -Encoding ascii
+          Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.version.outputs.version }}
+          name: v${{ needs.version.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/*.zip
+            dist/*.zip.sha256

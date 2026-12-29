@@ -1,26 +1,22 @@
 [package]
 name = "autoMouseClick"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # Matches cpui 0.4.3's own minimum Rust version (also covers edition 2024 let-chains).
 rust-version = "1.89"
-description = "Windows mouse auto-clicker with scheduling, custom hotkeys and .msck scripts"
+description = "Windows mouse auto-clicker with custom hotkeys and .msck scripts"
 publish = false
 
 [dependencies]
 cpui = { version = "0.4.3", features = ["i18n"] }
 
 [target.'cfg(windows)'.dependencies]
-# `Win32_Security` is required by `CreateMutexW`, whose `SECURITY_ATTRIBUTES` parameter is gated on it.
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
-    "Win32_Security",
     "Win32_System_LibraryLoader",
-    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
-    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

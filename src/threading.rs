@@ -1,12 +1,57 @@
 //! Small thread helpers shared by the hotkey listener and the key recorder.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 #[cfg(windows)]
 use std::sync::mpsc::Receiver;
+
+/// A spawned worker thread with its stop message and running flag, shared by the hotkey listener
+/// and the key recorder. `running` is cleared by the worker itself right before it exits.
+pub struct WorkerThread {
+    pub thread_id: u32,
+    pub running: Arc<AtomicBool>,
+    pub thread: Option<JoinHandle<()>>,
+}
+
+impl WorkerThread {
+    /// Whether the worker is still alive and has not cleared its running flag.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+    }
+
+    /// Posts `stop_message` to the worker's queue when it is still running. A failure is logged
+    /// rather than propagated: the caller is already tearing the worker down.
+    #[cfg(windows)]
+    pub fn request_stop(&self, stop_message: u32, name: &str) {
+        if self.is_running()
+            && let Err(error) = post_thread_message(self.thread_id, stop_message)
+        {
+            eprintln!("Could not ask the {name} to stop: {error}");
+        }
+    }
+
+    /// Joins the worker within `timeout`. Returns `true` when it did not finish in time and was
+    /// detached so the UI thread never blocks indefinitely on a stuck worker.
+    pub fn join_or_detach(&mut self, timeout: Duration, name: &str) -> bool {
+        let timed_out = self
+            .thread
+            .take()
+            .is_some_and(|thread| !join_with_timeout(thread, timeout));
+        if timed_out {
+            eprintln!("The {name} did not stop within {timeout:?}; detaching it");
+        }
+        timed_out
+    }
+}
 
 /// How long stopping a worker thread may wait before the UI gives up and detaches it.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(1);
@@ -118,16 +163,19 @@ pub fn await_worker_start(
     worker_name: &str,
     on_timeout: impl FnOnce(),
 ) -> Result<(u32, JoinHandle<()>), StartError> {
+    // Readiness and cleanup share one deadline: callers on the UI thread never wait longer
+    // than `timeout` even when the worker hangs after it has been asked to stop.
+    let deadline = Instant::now() + timeout;
     match ready.recv_timeout(timeout) {
         Ok(Ok(thread_id)) => Ok((thread_id, thread)),
         Ok(Err(error)) => {
-            if !join_with_timeout(thread, timeout) {
+            if !join_with_timeout(thread, deadline.saturating_duration_since(Instant::now())) {
                 eprintln!("The {worker_name} did not exit after a failed start; detaching it");
             }
             Err(StartError::Failed(error))
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            if !join_with_timeout(thread, timeout) {
+            if !join_with_timeout(thread, deadline.saturating_duration_since(Instant::now())) {
                 eprintln!("The {worker_name} did not report ready; detaching it");
             }
             Err(StartError::Stopped)
@@ -143,7 +191,7 @@ pub fn await_worker_start(
                 let _ = post_thread_message(thread_id, stop_message);
             }
             on_timeout();
-            if !join_with_timeout(thread, timeout) {
+            if !join_with_timeout(thread, deadline.saturating_duration_since(Instant::now())) {
                 eprintln!(
                     "The {worker_name} did not become ready within {timeout:?}; detaching it"
                 );

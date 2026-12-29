@@ -4,10 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::action_log::ActionLog;
 use crate::config::KeyCombo;
 use crate::i18n::{EN_US, translations};
 
@@ -71,21 +69,4 @@ pub(crate) fn set(tag: &str) -> LanguageGuard {
 
 pub(crate) fn english() -> LanguageGuard {
     set(EN_US)
-}
-
-/// Waits for `expected` background action log writes and returns their results.
-pub(crate) fn wait_for_log_results(log: &ActionLog, expected: usize) -> Vec<Result<(), String>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut results = Vec::new();
-    while results.len() < expected {
-        results.extend(log.take_results());
-        if results.len() < expected {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for action log writes"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-    results
 }

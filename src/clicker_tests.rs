@@ -1,20 +1,28 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 
 use super::*;
+use crate::keyboard_input::parse_key;
 use crate::test_support::TempDir;
 
 #[derive(Default)]
 struct FakeBackend {
     press_attempts: Cell<u32>,
     release_attempts: Cell<u32>,
+    key_down_attempts: Cell<u32>,
+    key_up_attempts: Cell<u32>,
     wheel_attempts: Cell<u32>,
     move_attempts: Cell<u32>,
-    launch_attempts: Cell<u32>,
     left_down: Cell<bool>,
     right_down: Cell<bool>,
+    keys_down: RefCell<BTreeSet<Key>>,
+    key_events: RefCell<Vec<String>>,
     fail_press: Cell<bool>,
     fail_releases_remaining: Cell<u32>,
+    fail_key_down: Cell<bool>,
+    fail_key_ups_remaining: Cell<u32>,
     press_notify: Option<Sender<()>>,
+    key_down_notify: Option<Sender<()>>,
 }
 
 impl FakeBackend {
@@ -26,15 +34,16 @@ impl FakeBackend {
     }
 
     fn is_stuck(&self) -> bool {
-        self.left_down.get() || self.right_down.get()
+        self.left_down.get() || self.right_down.get() || !self.keys_down.borrow().is_empty()
     }
 
     fn total_actions(&self) -> u32 {
         self.press_attempts.get()
             + self.release_attempts.get()
+            + self.key_down_attempts.get()
+            + self.key_up_attempts.get()
             + self.wheel_attempts.get()
             + self.move_attempts.get()
-            + self.launch_attempts.get()
     }
 }
 
@@ -62,6 +71,35 @@ impl Backend for FakeBackend {
         Ok(())
     }
 
+    fn key_down(&self, key: Key) -> Result<(), String> {
+        self.key_down_attempts.set(self.key_down_attempts.get() + 1);
+        if self.fail_key_down.get() {
+            return Err("fake key down failure".to_owned());
+        }
+        self.key_events
+            .borrow_mut()
+            .push(format!("down {}", key.name()));
+        self.keys_down.borrow_mut().insert(key);
+        if let Some(notify) = &self.key_down_notify {
+            let _ = notify.send(());
+        }
+        Ok(())
+    }
+
+    fn key_up(&self, key: Key) -> Result<(), String> {
+        self.key_up_attempts.set(self.key_up_attempts.get() + 1);
+        let remaining = self.fail_key_ups_remaining.get();
+        if remaining > 0 {
+            self.fail_key_ups_remaining.set(remaining - 1);
+            return Err("fake key up failure".to_owned());
+        }
+        self.key_events
+            .borrow_mut()
+            .push(format!("up {}", key.name()));
+        self.keys_down.borrow_mut().remove(&key);
+        Ok(())
+    }
+
     fn wheel(&self, _delta: i32) -> Result<(), String> {
         self.wheel_attempts.set(self.wheel_attempts.get() + 1);
         Ok(())
@@ -71,11 +109,6 @@ impl Backend for FakeBackend {
         self.move_attempts.set(self.move_attempts.get() + 1);
         Ok(())
     }
-
-    fn launch_program(&self, _path: &str, _cancel: &Receiver<()>) -> LaunchOutcome {
-        self.launch_attempts.set(self.launch_attempts.get() + 1);
-        LaunchOutcome::Started
-    }
 }
 
 fn task_with(mode: ScriptMode, interval: Duration, count: u32, random_jitter: bool) -> ClickTask {
@@ -84,29 +117,14 @@ fn task_with(mode: ScriptMode, interval: Duration, count: u32, random_jitter: bo
         interval,
         count,
         random_jitter,
-        schedule: None,
-        program_path: "C:\\Windows\\notepad.exe".to_owned(),
         script: Some(
             Script::parse("move 10 20\nleft_click\nscroll_up 1\nleft_down\nleft_up").unwrap(),
         ),
-        start_delay: Duration::ZERO,
     }
 }
 
 fn task(mode: ScriptMode) -> ClickTask {
     task_with(mode, Duration::from_millis(500), 5, false)
-}
-
-fn local_now_at(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> LocalNow {
-    LocalNow {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second: 0,
-        millis: 0,
-    }
 }
 
 #[test]
@@ -140,142 +158,6 @@ fn jitter_off_uses_the_exact_interval() {
 }
 
 #[test]
-fn scheduled_time_in_the_past_or_missing_starts_immediately() {
-    let now = local_now_at(2026, 12, 24, 7, 30);
-    assert_eq!(remaining_until(None, now), Duration::ZERO);
-    assert_eq!(
-        remaining_until(
-            Some((Date::new(2026, 12, 24).unwrap(), Time::new(7, 30).unwrap())),
-            now
-        ),
-        Duration::ZERO
-    );
-    assert_eq!(
-        remaining_until(
-            Some((Date::new(2026, 12, 24).unwrap(), Time::new(7, 29).unwrap())),
-            now
-        ),
-        Duration::ZERO
-    );
-}
-
-#[test]
-fn scheduled_time_waits_for_the_remaining_minutes_and_days() {
-    let now = local_now_at(2026, 12, 24, 7, 30);
-    let same_day = remaining_until(
-        Some((Date::new(2026, 12, 24).unwrap(), Time::new(7, 31).unwrap())),
-        now,
-    );
-    assert_eq!(same_day, Duration::from_secs(60));
-
-    let next_day = remaining_until(
-        Some((Date::new(2026, 12, 25).unwrap(), Time::new(7, 30).unwrap())),
-        now,
-    );
-    assert_eq!(next_day, Duration::from_secs(24 * 60 * 60));
-}
-
-#[test]
-fn scheduled_wait_uses_short_slices_until_the_local_clock_reaches_the_target() {
-    let (_sender, cancel) = mpsc::channel::<()>();
-    let target = Some((Date::new(2026, 12, 24).unwrap(), Time::new(7, 31).unwrap()));
-    let initial = local_now_at(2026, 12, 24, 7, 30);
-    let now = Cell::new(LocalNow {
-        second: 58,
-        ..initial
-    });
-    let mut waits = Vec::new();
-
-    let waited = wait_for_schedule_with(
-        &cancel,
-        target,
-        || Some(now.get()),
-        |_, duration| {
-            waits.push(duration);
-            let mut next = now.get();
-            next.second += duration.as_secs() as u8;
-            if next.second >= 60 {
-                next.minute += next.second / 60;
-                next.second %= 60;
-            }
-            now.set(next);
-            true
-        },
-    );
-
-    assert!(waited);
-    assert_eq!(waits, vec![Duration::from_secs(1), Duration::from_secs(1)]);
-}
-
-#[test]
-fn scheduled_wait_follows_the_wall_clock_after_a_manual_clock_change_or_sleep() {
-    let (_sender, cancel) = mpsc::channel::<()>();
-    let target = Some((Date::new(2026, 12, 24).unwrap(), Time::new(8, 0).unwrap()));
-    let now = Cell::new(local_now_at(2026, 12, 24, 7, 30));
-    let mut waits = Vec::new();
-
-    let waited = wait_for_schedule_with(
-        &cancel,
-        target,
-        || Some(now.get()),
-        |_, duration| {
-            waits.push(duration);
-            // Simulate the clock moving past the target while the worker slept.
-            now.set(local_now_at(2026, 12, 24, 8, 5));
-            true
-        },
-    );
-
-    assert!(waited);
-    assert_eq!(waits, vec![SCHEDULE_FAR_RECHECK_INTERVAL]);
-}
-
-#[test]
-fn schedule_recheck_is_coarse_only_while_the_target_is_far_away() {
-    assert_eq!(
-        schedule_recheck_slice(Duration::from_secs(24 * 60 * 60)),
-        SCHEDULE_FAR_RECHECK_INTERVAL
-    );
-    assert_eq!(
-        schedule_recheck_slice(Duration::from_secs(61)),
-        SCHEDULE_FAR_RECHECK_INTERVAL
-    );
-    assert_eq!(
-        schedule_recheck_slice(Duration::from_secs(60)),
-        Duration::from_secs(60).min(SCHEDULE_RECHECK_INTERVAL)
-    );
-    assert_eq!(
-        schedule_recheck_slice(Duration::from_millis(2_500)),
-        SCHEDULE_RECHECK_INTERVAL
-    );
-    assert_eq!(
-        schedule_recheck_slice(Duration::from_millis(400)),
-        Duration::from_millis(400)
-    );
-}
-
-#[test]
-fn scheduled_wait_stops_when_cancelled() {
-    let (_sender, cancel) = mpsc::channel::<()>();
-    let target = Some((Date::new(2026, 12, 24).unwrap(), Time::new(8, 0).unwrap()));
-    let now = local_now_at(2026, 12, 24, 7, 30);
-    let mut waits = 0;
-
-    let waited = wait_for_schedule_with(
-        &cancel,
-        target,
-        || Some(now),
-        |_, _| {
-            waits += 1;
-            false
-        },
-    );
-
-    assert!(!waited);
-    assert_eq!(waits, 1);
-}
-
-#[test]
 fn normal_click_modes_need_a_positive_interval_and_count() {
     let _language = crate::test_support::english();
     let config = ClickConfig::default();
@@ -287,45 +169,6 @@ fn normal_click_modes_need_a_positive_interval_and_count() {
     task.count = 1;
     task.interval = Duration::ZERO;
     assert!(task.validate().is_err());
-}
-
-#[test]
-fn an_incomplete_schedule_is_rejected_instead_of_starting_immediately() {
-    let _language = crate::test_support::english();
-    let mut config = ClickConfig {
-        trigger_date: Some(Date::new(2099, 1, 1).unwrap()),
-        trigger_time: Some(Time::new(9, 30).unwrap()),
-        ..ClickConfig::default()
-    };
-    assert!(ClickTask::from_config(&config).is_ok());
-
-    config.trigger_time = None;
-    assert_eq!(
-        ClickTask::from_config(&config).unwrap_err(),
-        "Choose both the trigger date and time."
-    );
-
-    config.trigger_date = None;
-    config.trigger_time = Some(Time::new(9, 30).unwrap());
-    assert_eq!(
-        ClickTask::from_config(&config).unwrap_err(),
-        "Choose both the trigger date and time."
-    );
-}
-
-#[test]
-fn program_launch_requires_a_path() {
-    let _language = crate::test_support::english();
-    let mut config = ClickConfig {
-        script_mode: ScriptMode::LaunchProgram,
-        ..ClickConfig::default()
-    };
-    assert_eq!(
-        ClickTask::from_config(&config).unwrap_err(),
-        "Choose a program to launch first."
-    );
-    config.program_path = "C:\\Windows\\notepad.exe".to_owned();
-    assert!(ClickTask::from_config(&config).is_ok());
 }
 
 #[test]
@@ -374,11 +217,13 @@ fn custom_scripts_are_snapshotted_from_the_chosen_file() {
     };
     let task = ClickTask::from_config(&config).unwrap();
     assert_eq!(task.mode, ScriptMode::Custom);
+    let script = task.script.unwrap();
+    let steps: Vec<&Step> = script.steps().iter().map(|node| &node.step).collect();
     assert_eq!(
-        task.script.unwrap().steps(),
-        &[
-            Step::Delay(Duration::from_millis(10)),
-            Step::Click(MouseButton::Left)
+        steps,
+        vec![
+            &Step::Delay(Duration::from_millis(10)),
+            &Step::Click(MouseButton::Left)
         ]
     );
 }
@@ -399,14 +244,15 @@ fn script_loops_execute_and_count_their_nested_commands() {
     .unwrap();
     let (_sender, cancel) = mpsc::channel::<()>();
     let backend = FakeBackend::default();
-    let mut held = HeldButtons::new(&backend);
+    let mut held = HeldInput::new(&backend);
     let mut completed = 0;
 
     let result = run_steps(script.steps(), &backend, &cancel, &mut held, &mut completed);
 
     assert!(result.is_ok());
     assert_eq!(completed, 1 + 3 + 2 * 2);
-    assert!(!held.any());
+    assert!(!held.any_button());
+    assert!(!held.any_key());
 }
 
 #[test]
@@ -415,7 +261,7 @@ fn cancelling_interrupts_a_script_delay_and_stops_further_steps() {
     let (sender, cancel) = mpsc::channel::<()>();
     let worker = thread::spawn(move || {
         let backend = FakeBackend::default();
-        let mut held = HeldButtons::new(&backend);
+        let mut held = HeldInput::new(&backend);
         let mut completed = 0;
         let result = run_steps(script.steps(), &backend, &cancel, &mut held, &mut completed);
         (matches!(result, Err(ScriptStop::Cancelled)), completed)
@@ -441,55 +287,6 @@ fn a_disconnected_cancel_channel_is_observed_before_instant_steps() {
 }
 
 #[test]
-fn a_program_launch_reports_the_shell_result_when_it_finishes_first() {
-    let (_cancel_sender, cancel) = mpsc::channel::<()>();
-    let (result_sender, result) = mpsc::channel();
-    result_sender.send(Ok(())).unwrap();
-    assert_eq!(wait_for_launch(&cancel, &result), LaunchOutcome::Started);
-
-    let (result_sender, result) = mpsc::channel();
-    result_sender.send(Err("launch failed".to_owned())).unwrap();
-    assert_eq!(
-        wait_for_launch(&cancel, &result),
-        LaunchOutcome::Failed("launch failed".to_owned())
-    );
-}
-
-#[test]
-fn cancelling_ends_a_program_launch_wait_while_the_shell_call_is_still_pending() {
-    let (cancel_sender, cancel) = mpsc::channel::<()>();
-    let (result_sender, result) = mpsc::channel::<Result<(), String>>();
-    let canceller = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(20));
-        drop(cancel_sender);
-    });
-    let started = Instant::now();
-    let outcome = wait_for_launch(&cancel, &result);
-    canceller.join().unwrap();
-
-    assert_eq!(outcome, LaunchOutcome::Cancelled);
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "Stop must not wait for the blocking shell call"
-    );
-    // The simulated shell call may finish later; its late result is simply ignored.
-    let _ = result_sender.send(Ok(()));
-}
-
-#[test]
-fn cancelling_reports_a_lost_launch_thread_as_a_failure() {
-    let (cancel_sender, cancel) = mpsc::channel::<()>();
-    drop(cancel_sender);
-    let (result_sender, result) = mpsc::channel::<Result<(), String>>();
-    drop(result_sender);
-
-    assert!(matches!(
-        wait_for_launch(&cancel, &result),
-        LaunchOutcome::Failed(_)
-    ));
-}
-
-#[test]
 fn cancellation_before_start_dispatches_no_action_in_any_mode() {
     for mode in [
         ScriptMode::LeftClick,
@@ -498,7 +295,6 @@ fn cancellation_before_start_dispatches_no_action_in_any_mode() {
         ScriptMode::RightHold,
         ScriptMode::ScrollUp,
         ScriptMode::ScrollDown,
-        ScriptMode::LaunchProgram,
         ScriptMode::Custom,
     ] {
         let (sender, cancel) = mpsc::channel::<()>();
@@ -585,13 +381,197 @@ fn a_hold_stopped_before_pressing_is_distinguishable_from_a_released_hold() {
 }
 
 #[test]
+fn keyboard_script_presses_and_releases_keys_in_order() {
+    let script = Script::parse("key_down ctrl\nkey_press c\nkey_up ctrl").unwrap();
+    let (_sender, cancel) = mpsc::channel::<()>();
+    let backend = FakeBackend::default();
+    let mut task = task(ScriptMode::Custom);
+    task.script = Some(script);
+
+    let report = execute_with(&backend, task, &cancel);
+
+    assert_eq!(report.completed, 3);
+    assert!(report.error.is_none());
+    assert!(!report.cancelled);
+    assert_eq!(
+        *backend.key_events.borrow(),
+        vec!["down ctrl", "down c", "up c", "up ctrl"]
+    );
+    assert!(!backend.is_stuck());
+}
+
+#[test]
+fn cancelling_a_keyboard_script_releases_held_keys() {
+    let script = Script::parse("key_down ctrl\ndelay 60000").unwrap();
+    let (press_sender, press_receiver) = mpsc::channel();
+    let (sender, cancel) = mpsc::channel::<()>();
+    let worker = thread::spawn(move || {
+        let backend = FakeBackend {
+            key_down_notify: Some(press_sender),
+            ..FakeBackend::default()
+        };
+        let mut task = task(ScriptMode::Custom);
+        task.script = Some(script);
+        let report = execute_with(&backend, task, &cancel);
+        (
+            report,
+            backend.is_stuck(),
+            backend.key_events.borrow().clone(),
+        )
+    });
+
+    press_receiver.recv_timeout(Duration::from_secs(1)).unwrap();
+    drop(sender);
+    let (report, stuck, events) = worker.join().unwrap();
+
+    assert!(report.cancelled);
+    assert!(report.error.is_none());
+    assert_eq!(report.completed, 1);
+    assert!(!stuck);
+    assert_eq!(events, vec!["down ctrl", "up ctrl"]);
+}
+
+#[test]
+fn a_failed_key_release_is_retried_and_cleaned_up() {
+    let _language = crate::test_support::english();
+    let script = Script::parse("key_down ctrl\nkey_up ctrl").unwrap();
+    let (_sender, cancel) = mpsc::channel::<()>();
+    let backend = FakeBackend {
+        fail_key_ups_remaining: Cell::new(1),
+        ..FakeBackend::default()
+    };
+    let mut task = task(ScriptMode::Custom);
+    task.script = Some(script);
+
+    let report = execute_with(&backend, task, &cancel);
+
+    assert!(report.error.is_some());
+    assert!(!report.cancelled);
+    assert_eq!(report.completed, 1);
+    assert_eq!(backend.key_down_attempts.get(), 1);
+    assert_eq!(backend.key_up_attempts.get(), 2);
+    assert!(!backend.is_stuck());
+}
+
+#[test]
+fn a_failed_key_press_release_is_cleaned_up_and_reported() {
+    let _language = crate::test_support::english();
+    let script = Script::parse("key_press c").unwrap();
+    let (_sender, cancel) = mpsc::channel::<()>();
+    let backend = FakeBackend {
+        fail_key_ups_remaining: Cell::new(1),
+        ..FakeBackend::default()
+    };
+    let mut task = task(ScriptMode::Custom);
+    task.script = Some(script);
+
+    let report = execute_with(&backend, task, &cancel);
+
+    assert!(report.error.is_some());
+    assert_eq!(report.completed, 0);
+    assert_eq!(backend.key_down_attempts.get(), 1);
+    assert_eq!(backend.key_up_attempts.get(), 2);
+    assert!(!backend.is_stuck());
+}
+
+#[test]
+fn held_keys_are_released_in_reverse_press_order() {
+    let backend = FakeBackend::default();
+    let mut held = HeldInput::new(&backend);
+    held.press_key(parse_key("ctrl").unwrap()).unwrap();
+    held.press_key(parse_key("shift").unwrap()).unwrap();
+
+    assert!(held.release_all().key.is_none());
+
+    assert_eq!(
+        *backend.key_events.borrow(),
+        vec!["down ctrl", "down shift", "up shift", "up ctrl"]
+    );
+    assert!(!backend.is_stuck());
+}
+
+#[test]
+fn a_release_failure_is_retried_once_before_reporting() {
+    let backend = FakeBackend {
+        fail_key_ups_remaining: Cell::new(1),
+        ..FakeBackend::default()
+    };
+    let mut held = HeldInput::new(&backend);
+    held.press_key(parse_key("ctrl").unwrap()).unwrap();
+
+    assert!(held.release_all().key.is_none());
+    assert_eq!(backend.key_up_attempts.get(), 2);
+    assert!(!backend.is_stuck());
+}
+
+#[test]
+fn combined_release_errors_are_merged_without_repeating_each_detail() {
+    let _language = crate::test_support::english();
+    let errors = |button: Option<&str>, key: Option<&str>| ReleaseErrors {
+        button: button.map(str::to_owned),
+        key: key.map(str::to_owned),
+    };
+    let both = combine_errors(
+        FailureKind::Finished,
+        errors(Some("button detail"), Some("key detail")),
+    );
+    assert_eq!(
+        both.as_deref(),
+        Some("Could not release a held mouse button or key: button detail / key detail")
+    );
+
+    let button_only = combine_errors(FailureKind::Finished, errors(Some("button detail"), None));
+    assert_eq!(
+        button_only.as_deref(),
+        Some("Could not release a held mouse button: button detail")
+    );
+
+    let key_only = combine_errors(FailureKind::Finished, errors(None, Some("key detail")));
+    assert_eq!(
+        key_only.as_deref(),
+        Some("Could not release a held key: key detail")
+    );
+
+    assert_eq!(
+        combine_errors(FailureKind::Finished, ReleaseErrors::default()),
+        None
+    );
+}
+
+#[test]
+fn a_script_ending_with_a_held_key_releases_it_and_reports_the_error() {
+    let _language = crate::test_support::english();
+    let script = Script::parse("key_down ctrl").unwrap();
+    let (_sender, cancel) = mpsc::channel::<()>();
+    let backend = FakeBackend::default();
+    let mut task = task(ScriptMode::Custom);
+    task.script = Some(script);
+
+    let report = execute_with(&backend, task, &cancel);
+
+    assert_eq!(
+        report.error.as_deref(),
+        Some("The script ended with keys still held (ctrl). Add the matching key_up commands.")
+    );
+    assert_eq!(report.completed, 1);
+    assert!(!report.cancelled);
+    assert!(!backend.is_stuck());
+    assert_eq!(*backend.key_events.borrow(), vec!["down ctrl", "up ctrl"]);
+}
+
+#[test]
 fn shutdown_cancels_a_waiting_job_and_returns_its_report() {
+    let dir = TempDir::new("clicker-shutdown");
+    let path = dir.join("wait.msck");
+    std::fs::write(&path, "delay 3600000\n").unwrap();
     let mut automation = Automation::new();
-    let config = ClickConfig::default();
+    let config = ClickConfig {
+        script_mode: ScriptMode::Custom,
+        script_file: path.to_string_lossy().into_owned(),
+        ..ClickConfig::default()
+    };
     let expected_mode = config.script_mode;
-    automation
-        .start(&config, Waker::new(|| {}), Duration::from_secs(3_600))
-        .unwrap();
+    automation.start(&config, Waker::new(|| {})).unwrap();
     assert!(automation.is_active());
 
     let report = automation

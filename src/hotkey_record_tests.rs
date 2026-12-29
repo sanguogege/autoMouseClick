@@ -17,6 +17,29 @@ fn raw_key(virtual_key: u16, ctrl: bool, alt: bool, shift: bool) -> RawKeyEvent 
     }
 }
 
+#[cfg(windows)]
+fn capture_class_exists(class_name: &[u16]) -> bool {
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassInfoExW, WNDCLASSEXW};
+
+    let mut info = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        ..Default::default()
+    };
+    let Ok(module) = (unsafe { GetModuleHandleW(None) }) else {
+        return false;
+    };
+    unsafe {
+        GetClassInfoExW(
+            Some(HINSTANCE(module.0)),
+            windows::core::PCWSTR(class_name.as_ptr()),
+            &mut info,
+        )
+    }
+    .is_ok()
+}
+
 fn recorder_with_raw_channel() -> (HotkeyRecorder, mpsc::Sender<RawKeyEvent>) {
     let mut recorder = HotkeyRecorder::default();
     recorder.start(Hotkey::F1);
@@ -215,35 +238,34 @@ fn every_seeded_modifier_is_cleared_when_all_of_its_physical_keys_are_released()
 fn auto_repeat_of_a_key_held_before_recording_is_not_treated_as_a_new_press() {
     let mut presses = PressTracker::new(HashSet::from([0xA2])); // left Ctrl held before start
 
-    // Auto-repeat while recording: not a new press and swallowed so the interface stays
-    // inert, but not remembered as a swallowed press: its real key-down already reached the
-    // window, so its key-up is forwarded normally too.
-    assert_eq!(presses.press(0xA2, true, true), (false, true));
+    // Auto-repeat while recording: not a new press. The key was already held before capture
+    // started, so it is not remembered as captured by this recording.
+    assert_eq!(presses.press(0xA2, true), (false, true));
     // Once recording ends the held key's repeats are forwarded again, keeping the stream
     // balanced for the window that saw the original key-down.
-    assert_eq!(presses.press(0xA2, false, true), (false, false));
-    assert!(!presses.release(0xA2, true));
+    assert_eq!(presses.press(0xA2, false), (false, false));
+    assert!(!presses.release(0xA2));
 
-    // A key pressed while recording is swallowed: repeats and the key-up pair with it.
-    assert_eq!(presses.press(0x4B, true, true), (true, true));
-    assert_eq!(presses.press(0x4B, true, true), (false, true));
-    assert!(presses.release(0x4B, true));
+    // A key pressed while recording is captured: repeats and the key-up pair with it.
+    assert_eq!(presses.press(0x4B, true), (true, true));
+    assert_eq!(presses.press(0x4B, true), (false, true));
+    assert!(presses.release(0x4B));
 }
 
 #[cfg(windows)]
 #[test]
-fn repeats_of_a_key_swallowed_while_recording_stay_swallowed_after_recording_ends() {
+fn repeats_of_a_key_captured_while_recording_stay_marked_after_recording_ends() {
     let mut presses = PressTracker::default();
-    assert_eq!(presses.press(0x4B, true, true), (true, true));
+    assert_eq!(presses.press(0x4B, true), (true, true));
     // The recording has ended but the key is still physically held.
-    assert_eq!(presses.press(0x4B, false, true), (false, true));
-    assert!(presses.release(0x4B, true));
-    assert_eq!(presses.press(0x4B, false, true), (true, false));
+    assert_eq!(presses.press(0x4B, false), (false, true));
+    assert!(presses.release(0x4B));
+    assert_eq!(presses.press(0x4B, false), (true, false));
 }
 
 #[cfg(windows)]
 #[test]
-fn capture_thread_installs_the_hook_and_stops_on_request() {
+fn capture_thread_installs_raw_input_and_stops_on_request() {
     let mut recorder = HotkeyRecorder::default();
     recorder
         .start_with_capture(Hotkey::F1, Waker::new(|| {}))
@@ -252,16 +274,34 @@ fn capture_thread_installs_the_hook_and_stops_on_request() {
     assert!(recorder.capture.is_some());
     let capture = recorder.capture.as_ref().unwrap();
     let capturing = Arc::clone(&capture.capturing);
-    let hook = Arc::clone(&capture.hook);
+    let window = Arc::clone(&capture.window);
+    let class_name: Vec<u16> = format!(
+        "autoMouseClickHotkeyCapture_{}_{}_{}\0",
+        std::process::id(),
+        capture.worker.thread_id,
+        CAPTURE_CLASS_SEQUENCE.load(Ordering::Relaxed) - 1
+    )
+    .encode_utf16()
+    .collect();
     assert!(capturing.load(Ordering::Acquire));
-    assert_ne!(hook.load(Ordering::Acquire), 0);
+    assert_ne!(window.load(Ordering::Acquire), 0);
+    assert!(
+        capture_class_exists(&class_name),
+        "the capture window class should exist while recording"
+    );
 
     // Cancelling finishes the recording, disables the hook immediately and joins the thread.
     assert_eq!(recorder.cancel(), Some(Hotkey::F1));
     assert!(!recorder.is_recording());
     assert!(recorder.capture.is_none());
     assert!(!capturing.load(Ordering::Acquire));
-    assert_eq!(hook.load(Ordering::Acquire), 0);
+    assert_eq!(window.load(Ordering::Acquire), 0);
+
+    // The window class must not outlive the recording either.
+    assert!(
+        !capture_class_exists(&class_name),
+        "the capture window class was not unregistered"
+    );
 }
 
 #[cfg(windows)]
@@ -289,6 +329,63 @@ fn modifier_state_follows_keydown_and_keyup_events() {
 
 #[cfg(windows)]
 #[test]
+fn a_chord_started_in_the_window_is_captured_after_a_shortcut_moves_focus_away() {
+    let mut chord = false;
+    let mut modifiers = ModifierState::default();
+
+    modifiers.update(0xA2, true); // Ctrl pressed while our window is focused
+    assert!(update_chord_and_capture(
+        &mut chord, 0xA2, true, true, true, modifiers
+    ));
+    assert!(chord);
+
+    modifiers.update(0xA4, true); // Alt pressed while our window is still focused
+    assert!(update_chord_and_capture(
+        &mut chord, 0xA4, true, true, true, modifiers
+    ));
+
+    // Handling Ctrl+Alt+A in another app moves focus away before A reaches this hook. The chord
+    // still belongs to the recording, so A is captured instead of silently cancelling it.
+    modifiers.update(0x41, true);
+    assert!(update_chord_and_capture(
+        &mut chord, 0x41, true, true, false, modifiers
+    ));
+
+    // Releasing all modifiers clears the chord even if recording is still unwinding.
+    for key in [0x41, 0xA2, 0xA4] {
+        modifiers.update(key, false);
+        let _ = update_chord_and_capture(&mut chord, key, false, true, false, modifiers);
+    }
+    assert!(!chord);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_key_pressed_only_after_focus_moved_away_is_not_captured() {
+    let mut chord = false;
+    let mut modifiers = ModifierState::default();
+
+    // The user clicked another application without starting a chord here, then typed there.
+    modifiers.update(0xA2, true);
+    assert!(!update_chord_and_capture(
+        &mut chord, 0xA2, true, true, false, modifiers
+    ));
+    modifiers.update(0x4B, true);
+    assert!(!update_chord_and_capture(
+        &mut chord, 0x4B, true, true, false, modifiers
+    ));
+    assert!(!chord);
+
+    // Once recording is over, even an old chord state cannot capture anything.
+    chord = true;
+    assert!(!update_chord_and_capture(
+        &mut chord, 0x4B, true, false, true, modifiers
+    ));
+    assert!(!chord);
+}
+
+#[cfg(windows)]
+#[test]
 fn a_capture_thread_that_exited_reports_an_interruption() {
     let previous = Hotkey::F1;
     let mut recorder = HotkeyRecorder::default();
@@ -298,11 +395,13 @@ fn a_capture_thread_that_exited_reports_an_interruption() {
         thread::yield_now();
     }
     recorder.capture = Some(CaptureThread {
-        thread_id: 0,
-        running: Arc::new(AtomicBool::new(false)),
+        worker: WorkerThread {
+            thread_id: 0,
+            running: Arc::new(AtomicBool::new(false)),
+            thread: Some(thread),
+        },
         capturing: Arc::new(AtomicBool::new(false)),
-        hook: Arc::new(AtomicUsize::new(0)),
-        thread: Some(thread),
+        window: Arc::new(AtomicUsize::new(0)),
     });
 
     let event = recorder.handle_input(&Input::default());

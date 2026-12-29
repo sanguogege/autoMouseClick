@@ -1,8 +1,0 @@
-# 从 (500, 400) 按住左键拖到 (900, 400)，然后松开。
-move 500 400
-delay 100
-left_down
-delay 100
-move 900 400
-delay 100
-left_up

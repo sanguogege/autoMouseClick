@@ -1,12 +1,13 @@
 //! Captures a custom global-hotkey combination from keyboard input.
 //!
 //! On Windows, Winit/CPUI can fail to deliver keys pressed with Ctrl+Alt together (the pair is
-//! treated like AltGr by the Windows keyboard stack), so those combinations never reach CPUI's
-//! `Input::shortcuts`. While recording, a tiny capture thread therefore installs a low-level
-//! keyboard hook (`WH_KEYBOARD_LL`) and reads every main-key press with its modifier state.
-//! A hook is used instead of polling `GetAsyncKeyState` so quick taps and a modifier released
-//! right after the main key cannot slip between two polls. CPUI's per-frame shortcuts remain as a
-//! fallback for input paths the hook cannot see (for example synthetic window messages).
+//! treated like AltGr by the Windows keyboard stack), and another program's registered global
+//! hotkey can consume the main key before this window sees it. While recording, a tiny capture
+//! thread therefore registers for background raw keyboard input and reads every key transition
+//! with its modifier state. While a modifier chord is held it also polls `GetAsyncKeyState` so a
+//! main key consumed by another app's shortcut handler is still captured. CPUI's per-frame
+//! shortcuts remain as a fallback for input paths raw input cannot see (for example window
+//! messages posted directly by tests).
 //!
 //! Pure modifier presses keep the recorder waiting for a main key. Escape or losing window
 //! focus cancels and restores the previous hotkey; the caller removes the old global registration
@@ -22,14 +23,14 @@ use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 use cpui::{Input, Key, KeyCode, Waker, t};
 
 use crate::config::{Hotkey, KeyCombo, is_supported_hotkey_key, named_key_virtual_key};
-use crate::threading::STOP_TIMEOUT;
 #[cfg(windows)]
-use crate::threading::{MessageLoopExit, START_TIMEOUT, create_thread_queue, run_message_loop};
+use crate::threading::{MessageLoopExit, START_TIMEOUT, create_thread_queue};
+use crate::threading::{STOP_TIMEOUT, WorkerThread};
 
 /// A hint for the status line while recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,7 +60,7 @@ pub enum RecordEvent {
     Recorded(KeyCombo),
 }
 
-/// A real key transition reported by the Windows keyboard hook.
+/// A real key transition reported by the Windows capture thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RawKeyEvent {
     virtual_key: u16,
@@ -69,51 +70,35 @@ struct RawKeyEvent {
 }
 
 struct CaptureThread {
-    #[cfg(windows)]
-    thread_id: u32,
-    #[cfg(windows)]
-    running: Arc<AtomicBool>,
-    /// Shared with the hook callback; clearing it immediately stops the hook from recording or
-    /// swallowing keys, even if the capture thread cannot be joined and is left detached.
+    worker: WorkerThread,
+    /// Shared with the raw-input window; clearing it immediately stops recording even if the
+    /// capture thread cannot be joined and is left detached.
     #[cfg(windows)]
     capturing: Arc<AtomicBool>,
-    /// The installed hook handle, shared with the capture thread so a timed-out capture thread
-    /// can still be unhooked immediately from the UI thread.
+    /// The hidden capture window, shared with the capture thread so cleanup can still be requested
+    /// if the thread misses the stop timeout.
     #[cfg(windows)]
-    hook: Arc<AtomicUsize>,
-    thread: Option<JoinHandle<()>>,
+    window: Arc<AtomicUsize>,
 }
 
 impl CaptureThread {
     #[cfg(windows)]
     fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire)
-            && self
-                .thread
-                .as_ref()
-                .is_some_and(|thread| !thread.is_finished())
+        self.worker.is_running()
     }
 
     fn stop(mut self) {
         #[cfg(windows)]
         {
             self.capturing.store(false, Ordering::Release);
+            self.worker
+                .request_stop(RECORDER_STOP_MESSAGE, "key recorder");
         }
-        #[cfg(windows)]
-        if self.is_running()
-            && let Err(error) =
-                crate::threading::post_thread_message(self.thread_id, RECORDER_STOP_MESSAGE)
-        {
-            eprintln!("Could not ask the key recorder to stop: {error}");
-        }
-        if let Some(thread) = self.thread.take()
-            && !crate::threading::join_with_timeout(thread, STOP_TIMEOUT)
-        {
-            // Never block the UI forever on a capture thread that failed to shut down; it is
-            // detached and the hook is removed here instead of waiting for that thread to exit.
-            eprintln!("The key recorder did not stop within {STOP_TIMEOUT:?}; detaching it");
+        if self.worker.join_or_detach(STOP_TIMEOUT, "key recorder") {
+            // Ask a stuck capture thread to close its raw-input window instead of leaving capture
+            // active. The callback also checks `capturing`, which is already false.
             #[cfg(windows)]
-            unhook_installed(&self.hook);
+            close_capture_window(&self.window);
         }
     }
 }
@@ -298,27 +283,34 @@ const VK_ESCAPE: u16 = 0x1B;
 #[cfg(windows)]
 const RECORDER_STOP_MESSAGE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 2;
 
-/// Handed to the low-level hook callback on the capture thread. The callback has no user-data
-/// pointer, so the current thread stores its sink here while the hook is installed.
+/// Makes each capture window class unique even if a cleaning-up thread is still alive and
+/// Windows has already recycled a thread id for the next recorder.
 #[cfg(windows)]
-struct HookSink {
+static CAPTURE_CLASS_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+
+/// Handed to the raw-input window on the capture thread. The window procedure has no user-data
+/// pointer, so the current thread stores its sink here while recording captures input.
+#[cfg(windows)]
+struct RawSink {
     sender: Sender<RawKeyEvent>,
     waker: Waker,
     process_id: u32,
     modifiers: ModifierState,
     capturing: Arc<AtomicBool>,
     presses: PressTracker,
+    /// Whether the current Ctrl/Alt/Shift chord began while this window had focus. This lets the
+    /// recorder capture the main key of a chord whose shortcut handler moved focus to another app.
+    chord_in_progress: bool,
 }
 
-/// Keeps the physical key-down state separately from the keys whose events this recorder has
-/// swallowed. A modifier held before recording started has already delivered its original
-/// key-down to the window; its auto-repeat key-downs must therefore neither be recorded nor make
-/// the later key-up disappear.
+/// Keeps the physical key-down state separately from keys captured by this recording. A modifier
+/// held before recording started has already delivered its original key-down before capture
+/// began; its auto-repeat key-downs must therefore not be recorded as new presses.
 #[cfg(windows)]
 #[derive(Debug, Default)]
 struct PressTracker {
     down: HashSet<u16>,
-    swallowed: HashSet<u16>,
+    captured: HashSet<u16>,
 }
 
 #[cfg(windows)]
@@ -326,57 +318,55 @@ impl PressTracker {
     fn new(down: HashSet<u16>) -> Self {
         Self {
             down,
-            swallowed: HashSet::new(),
+            captured: HashSet::new(),
         }
     }
 
-    /// Records a key-down and returns `(is_a_new_press, should_swallow)`. An auto-repeat is never
-    /// a new press. While recording it is still swallowed so the interface stays inert; after
-    /// recording ends only repeats of a key whose original key-down was swallowed stay swallowed.
-    fn press(&mut self, virtual_key: u16, capturing: bool, ours: bool) -> (bool, bool) {
+    /// Records a key-down and returns `(is_a_new_press, is_captured_or_repeating)`. An auto-repeat
+    /// is never a new press. Repeats of a captured key stay marked so a later key-up can be paired
+    /// with the key-down that started the recording.
+    fn press(&mut self, virtual_key: u16, capturing: bool) -> (bool, bool) {
         if !self.down.insert(virtual_key) {
-            return (
-                false,
-                ours && (capturing || self.swallowed.contains(&virtual_key)),
-            );
+            return (false, capturing || self.captured.contains(&virtual_key));
         }
         if capturing {
-            self.swallowed.insert(virtual_key);
+            self.captured.insert(virtual_key);
             (true, true)
         } else {
             (true, false)
         }
     }
 
-    /// Records a key-up and returns whether it belongs to a key-down this recorder swallowed.
-    fn release(&mut self, virtual_key: u16, ours: bool) -> bool {
+    /// Records a key-up and returns whether it belongs to a key captured by this recording.
+    fn release(&mut self, virtual_key: u16) -> bool {
         self.down.remove(&virtual_key);
-        self.swallowed.remove(&virtual_key) && ours
+        self.captured.remove(&virtual_key)
     }
 }
 
-/// Tracks physical modifier transitions in the hook thread. Low-level keyboard hooks run before
-/// the asynchronous key state is guaranteed to be updated for the current event, so maintaining
-/// the state from the hook's own keydown/keyup stream avoids stale modifier reads.
+/// Tracks physical modifier transitions from the capture thread's own keydown/keyup stream.
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, Default)]
-struct ModifierState {
-    left_ctrl: bool,
-    right_ctrl: bool,
-    generic_ctrl: bool,
-    left_alt: bool,
-    right_alt: bool,
-    generic_alt: bool,
-    left_shift: bool,
-    right_shift: bool,
-    generic_shift: bool,
-}
+struct ModifierState(u16);
 
 #[cfg(windows)]
 impl ModifierState {
-    /// Reads the physical modifier state once when the hook is installed so a modifier already
+    const LEFT_CTRL: u16 = 1 << 0; // VK_LCONTROL
+    const RIGHT_CTRL: u16 = 1 << 1; // VK_RCONTROL
+    const GENERIC_CTRL: u16 = 1 << 2; // VK_CONTROL
+    const LEFT_ALT: u16 = 1 << 3; // VK_LMENU
+    const RIGHT_ALT: u16 = 1 << 4; // VK_RMENU
+    const GENERIC_ALT: u16 = 1 << 5; // VK_MENU
+    const LEFT_SHIFT: u16 = 1 << 6; // VK_LSHIFT
+    const RIGHT_SHIFT: u16 = 1 << 7; // VK_RSHIFT
+    const GENERIC_SHIFT: u16 = 1 << 8; // VK_SHIFT
+    const CTRL_MASK: u16 = Self::LEFT_CTRL | Self::RIGHT_CTRL | Self::GENERIC_CTRL;
+    const ALT_MASK: u16 = Self::LEFT_ALT | Self::RIGHT_ALT | Self::GENERIC_ALT;
+    const SHIFT_MASK: u16 = Self::LEFT_SHIFT | Self::RIGHT_SHIFT | Self::GENERIC_SHIFT;
+
+    /// Reads the physical modifier state once when capture starts so a modifier already
     /// held before recording started is included in the first captured combination. Subsequent
-    /// events are maintained by [`Self::update`] from the hook's own key stream.
+    /// events are maintained by [`Self::update`] from the capture thread's own key stream.
     fn from_os() -> Self {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
@@ -388,52 +378,60 @@ impl ModifierState {
 
     /// Seeds the state from the OS. Only the physical left/right modifier codes are read:
     /// `GetAsyncKeyState(VK_CONTROL)` answers for either side, and seeding the generic flag from
-    /// it would leave that flag stuck once the hook's side-specific key-up arrives.
+    /// it would leave that flag stuck once the side-specific key-up arrives.
     fn from_query(mut down: impl FnMut(u16) -> bool) -> Self {
-        Self {
-            left_ctrl: down(0xA2),   // VK_LCONTROL
-            right_ctrl: down(0xA3),  // VK_RCONTROL
-            generic_ctrl: false,     // only set by a generic hook event
-            left_alt: down(0xA4),    // VK_LMENU
-            right_alt: down(0xA5),   // VK_RMENU
-            generic_alt: false,      // only set by a generic hook event
-            left_shift: down(0xA0),  // VK_LSHIFT
-            right_shift: down(0xA1), // VK_RSHIFT
-            generic_shift: false,    // only set by a generic hook event
+        let mut state = Self::default();
+        for (virtual_key, bit) in [
+            (0xA2, Self::LEFT_CTRL),
+            (0xA3, Self::RIGHT_CTRL),
+            (0xA4, Self::LEFT_ALT),
+            (0xA5, Self::RIGHT_ALT),
+            (0xA0, Self::LEFT_SHIFT),
+            (0xA1, Self::RIGHT_SHIFT),
+        ] {
+            if down(virtual_key) {
+                state.0 |= bit;
+            }
         }
+        state
     }
 
     fn update(&mut self, virtual_key: u16, down: bool) {
-        match virtual_key {
-            0x11 => self.generic_ctrl = down,  // VK_CONTROL
-            0xA2 => self.left_ctrl = down,     // VK_LCONTROL
-            0xA3 => self.right_ctrl = down,    // VK_RCONTROL
-            0x12 => self.generic_alt = down,   // VK_MENU
-            0xA4 => self.left_alt = down,      // VK_LMENU
-            0xA5 => self.right_alt = down,     // VK_RMENU
-            0x10 => self.generic_shift = down, // VK_SHIFT
-            0xA0 => self.left_shift = down,    // VK_LSHIFT
-            0xA1 => self.right_shift = down,   // VK_RSHIFT
-            _ => {}
+        let bit = match virtual_key {
+            0x11 => Self::GENERIC_CTRL,
+            0xA2 => Self::LEFT_CTRL,
+            0xA3 => Self::RIGHT_CTRL,
+            0x12 => Self::GENERIC_ALT,
+            0xA4 => Self::LEFT_ALT,
+            0xA5 => Self::RIGHT_ALT,
+            0x10 => Self::GENERIC_SHIFT,
+            0xA0 => Self::LEFT_SHIFT,
+            0xA1 => Self::RIGHT_SHIFT,
+            _ => return,
+        };
+        if down {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
         }
     }
 
     fn ctrl(self) -> bool {
-        self.left_ctrl || self.right_ctrl || self.generic_ctrl
+        self.0 & Self::CTRL_MASK != 0
     }
 
     fn alt(self) -> bool {
-        self.left_alt || self.right_alt || self.generic_alt
+        self.0 & Self::ALT_MASK != 0
     }
 
     fn shift(self) -> bool {
-        self.left_shift || self.right_shift || self.generic_shift
+        self.0 & Self::SHIFT_MASK != 0
     }
 }
 
 #[cfg(windows)]
 thread_local! {
-    static HOOK_SINK: RefCell<Option<HookSink>> = const { RefCell::new(None) };
+    static RAW_SINK: RefCell<Option<RawSink>> = const { RefCell::new(None) };
 }
 
 /// Marks the capture thread alive while `capture_keys` runs. Dropping the guard clears the
@@ -458,25 +456,67 @@ impl Drop for RunningGuard {
     }
 }
 
-/// Main keys the hook reports to the recorder. Every non-modifier key is reported so unsupported
+/// Main keys the capture thread reports to the recorder. Every non-modifier key is reported so unsupported
 /// keys can produce the "key not supported" hint; modifier keys themselves never become a
 /// recorded "main key".
 #[cfg(windows)]
 fn is_reportable_virtual_key(virtual_key: u16) -> bool {
-    !matches!(
+    !is_modifier_virtual_key(virtual_key)
+}
+
+/// Modifier keys that never become a recorded main key. Win is included so it stays inert while
+/// recording, but it cannot start a chord because a valid custom hotkey needs Ctrl or Alt.
+#[cfg(windows)]
+fn is_modifier_virtual_key(virtual_key: u16) -> bool {
+    matches!(
         virtual_key,
         0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0x5D | 0xA0..=0xA5
     )
 }
 
-/// The keys that are physically down when the hook is installed. A key already held at that
+/// Ctrl, Alt or Shift. Pressing one of these while this window has focus marks a chord as
+/// belonging to this window, so its main key is still captured if handling the shortcut moves
+/// focus to another application first.
+#[cfg(windows)]
+fn is_chord_modifier(virtual_key: u16) -> bool {
+    matches!(virtual_key, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5)
+}
+
+/// Updates the in-progress chord state after `modifiers` has been updated for this key event and
+/// returns whether the event belongs to the recording. A global shortcut handled by another app
+/// can move focus to that app before the main key of the combination reaches this capture thread.
+/// The modifiers were already pressed in this window, so the chord stays owned by this recording
+/// even though the foreground has changed. A fresh key pressed after focus moved to another app
+/// never starts a chord and is therefore not recorded.
+#[cfg(windows)]
+fn update_chord_and_capture(
+    chord_in_progress: &mut bool,
+    virtual_key: u16,
+    key_down: bool,
+    recording: bool,
+    ours: bool,
+    modifiers: ModifierState,
+) -> bool {
+    if !recording {
+        *chord_in_progress = false;
+        return false;
+    }
+    if key_down && ours && is_chord_modifier(virtual_key) {
+        *chord_in_progress = true;
+    } else if !key_down && !modifiers.ctrl() && !modifiers.alt() && !modifiers.shift() {
+        *chord_in_progress = false;
+    }
+    ours || *chord_in_progress
+}
+
+/// The keys that are physically down when capture starts. A key already held at that
 /// moment already delivered its key-down earlier, so its first repeat must not be mistaken for a
 /// new press.
 #[cfg(windows)]
 fn keys_down_at_start() -> HashSet<u16> {
     use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 
-    // 0x01..=0x07 are mouse buttons, which never arrive through this keyboard hook.
+    // 0x01..=0x07 are mouse buttons, which never arrive through keyboard raw input.
     (0x08..=0xFEu16)
         .filter(|&virtual_key| {
             // SAFETY: GetAsyncKeyState takes a plain virtual-key code.
@@ -492,43 +532,110 @@ struct CaptureStart {
     ready: Sender<Result<u32, String>>,
     running: Arc<AtomicBool>,
     capturing: Arc<AtomicBool>,
-    hook: Arc<AtomicUsize>,
+    window: Arc<AtomicUsize>,
     thread_id: Arc<AtomicU32>,
     canceled: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
-struct HookGuard {
-    slot: Arc<AtomicUsize>,
+struct WindowClassGuard {
+    instance: windows::Win32::Foundation::HINSTANCE,
+    class_name: Vec<u16>,
 }
 
 #[cfg(windows)]
-impl HookGuard {
-    fn new(slot: Arc<AtomicUsize>, hook: windows::Win32::UI::WindowsAndMessaging::HHOOK) -> Self {
-        slot.store(hook.0 as usize, Ordering::Release);
-        Self { slot }
+impl WindowClassGuard {
+    fn new(class_name: Vec<u16>, instance: windows::Win32::Foundation::HINSTANCE) -> Self {
+        Self {
+            instance,
+            class_name,
+        }
+    }
+
+    fn wide_name(&self) -> windows::core::PCWSTR {
+        windows::core::PCWSTR(self.class_name.as_ptr())
     }
 }
 
 #[cfg(windows)]
-impl Drop for HookGuard {
+impl Drop for WindowClassGuard {
     fn drop(&mut self) {
-        unhook_installed(&self.slot);
+        use windows::Win32::UI::WindowsAndMessaging::UnregisterClassW;
+
+        // SAFETY: the class belongs to this module and the name is NUL-terminated. Any window
+        // created from it is destroyed before this field is dropped.
+        unsafe {
+            let _ = UnregisterClassW(self.wide_name(), Some(self.instance));
+        }
     }
 }
 
-/// Removes the installed keyboard hook, taking ownership of the handle atomically so the capture
-/// thread and the UI thread cannot both unhook it. `UnhookWindowsHookEx` may be called from any
-/// thread, so a timed-out capture thread can still release its hook promptly.
 #[cfg(windows)]
-fn unhook_installed(slot: &AtomicUsize) {
-    use windows::Win32::UI::WindowsAndMessaging::{HHOOK, UnhookWindowsHookEx};
+struct WindowGuard {
+    slot: Arc<AtomicUsize>,
+    window: windows::Win32::Foundation::HWND,
+    /// Dropped after `WindowGuard::drop` has destroyed the window.
+    _class: WindowClassGuard,
+}
+
+#[cfg(windows)]
+impl WindowGuard {
+    fn new(
+        slot: Arc<AtomicUsize>,
+        window: windows::Win32::Foundation::HWND,
+        class: WindowClassGuard,
+    ) -> Self {
+        slot.store(window.0 as usize, Ordering::Release);
+        Self {
+            slot,
+            window,
+            _class: class,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowGuard {
+    fn drop(&mut self) {
+        use windows::Win32::UI::Input::{RIDEV_REMOVE, RegisterRawInputDevices};
+
+        self.slot.swap(0, Ordering::AcqRel);
+        // SAFETY: the handle is the hidden window created on this capture thread. Destroying
+        // it from that same thread also removes its raw-input registration. This also runs
+        // when a close was requested after a stop timeout, so the class is always released.
+        unsafe {
+            let remove = windows::Win32::UI::Input::RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x06,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: windows::Win32::Foundation::HWND::default(),
+            };
+            let _ = RegisterRawInputDevices(
+                &[remove],
+                std::mem::size_of::<windows::Win32::UI::Input::RAWINPUTDEVICE>() as u32,
+            );
+            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.window);
+        }
+    }
+}
+
+/// Asks the capture thread to close its hidden window when the normal stop handshake timed out.
+/// A window can only be destroyed by its owning thread, so this posts WM_CLOSE instead.
+#[cfg(windows)]
+fn close_capture_window(slot: &AtomicUsize) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
     let raw = slot.swap(0, Ordering::AcqRel);
     if raw != 0 {
-        // SAFETY: the handle came from SetWindowsHookExW and the swap guarantees one unhook.
+        // SAFETY: the handle is a live window while the capture thread owns it.
         unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(raw as *mut core::ffi::c_void));
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut core::ffi::c_void)),
+                WM_CLOSE,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 }
@@ -538,14 +645,14 @@ fn spawn_key_capture(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<Captur
     let (ready_sender, ready) = mpsc::channel::<Result<u32, String>>();
     let running = Arc::new(AtomicBool::new(true));
     let capturing = Arc::new(AtomicBool::new(true));
-    let hook = Arc::new(AtomicUsize::new(0));
+    let window = Arc::new(AtomicUsize::new(0));
     let thread_id = Arc::new(AtomicU32::new(0));
     let canceled = Arc::new(AtomicBool::new(false));
     let start = CaptureStart {
         ready: ready_sender,
         running: Arc::clone(&running),
         capturing: Arc::clone(&capturing),
-        hook: Arc::clone(&hook),
+        window: Arc::clone(&window),
         thread_id: Arc::clone(&thread_id),
         canceled: Arc::clone(&canceled),
     };
@@ -565,11 +672,10 @@ fn spawn_key_capture(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<Captur
         RECORDER_STOP_MESSAGE,
         "key recorder",
         || {
-            // The hook may still be installed by a thread that missed the deadline. Stop it
-            // from recording and unhook immediately instead of leaving a low-level hook behind
-            // if the thread is stuck.
+            // Stop recording immediately even if the capture thread missed the deadline, and ask
+            // its raw-input window to close.
             capturing.store(false, Ordering::Release);
-            unhook_installed(&hook);
+            close_capture_window(&window);
         },
     )
     .map_err(|error| match error {
@@ -578,32 +684,38 @@ fn spawn_key_capture(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<Captur
         crate::threading::StartError::TimedOut => t!("error-recorder-start-timeout").to_string(),
     })?;
     Ok(CaptureThread {
-        thread_id,
-        running,
+        worker: WorkerThread {
+            thread_id,
+            running,
+            thread: Some(thread),
+        },
         capturing,
-        hook,
-        thread: Some(thread),
+        window,
     })
 }
 
 #[cfg(windows)]
 fn capture_keys(sender: Sender<RawKeyEvent>, waker: Waker, start: CaptureStart) {
-    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::Foundation::{HINSTANCE, HWND};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_KEYBOARD_LL};
+    use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_INPUTSINK, RegisterRawInputDevices};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, RegisterClassExW, WINDOW_EX_STYLE, WNDCLASSEXW, WS_OVERLAPPED,
+    };
+    use windows::core::{PCWSTR, w};
 
     let CaptureStart {
         ready,
         running,
         capturing,
-        hook: hook_slot,
+        window: window_slot,
         thread_id: started_thread_id,
         canceled,
     } = start;
 
-    // Create the thread's message queue first so the hook can deliver callbacks immediately and
-    // the UI can post the stop message as soon as the thread reports its id.
+    // Create the thread's message queue first so raw-input messages can be delivered and the UI
+    // can post the stop message as soon as the thread reports its id.
     let message = create_thread_queue();
 
     let mut guard = RunningGuard {
@@ -622,63 +734,155 @@ fn capture_keys(sender: Sender<RawKeyEvent>, waker: Waker, start: CaptureStart) 
     }
     // SAFETY: GetCurrentProcessId has no preconditions.
     let process_id = unsafe { GetCurrentProcessId() };
-    HOOK_SINK.with(|sink| {
-        *sink.borrow_mut() = Some(HookSink {
+    let modifiers = ModifierState::from_os();
+    let keys_down = keys_down_at_start();
+    RAW_SINK.with(|sink| {
+        *sink.borrow_mut() = Some(RawSink {
             sender,
             waker,
             process_id,
-            modifiers: ModifierState::from_os(),
+            modifiers,
             capturing,
-            presses: PressTracker::new(keys_down_at_start()),
+            presses: PressTracker::new(keys_down),
+            // Modifiers already held when recording starts also belong to the in-progress chord.
+            chord_in_progress: modifiers.ctrl() || modifiers.alt(),
         });
     });
 
-    let installed = unsafe { GetModuleHandleW(None) }.and_then(|module| {
-        // SAFETY: the callback lives in this module and the thread owns a message queue.
-        unsafe {
-            SetWindowsHookExW(
-                WH_KEYBOARD_LL,
-                Some(keyboard_hook),
-                Some(HINSTANCE(module.0)),
+    // Raw input is delivered to this hidden window even while another application has focus or
+    // has claimed the combination with RegisterHotKey. Unlike a low-level hook it never swallows
+    // keys, so another program may still handle the shortcut; the captured combination then goes
+    // through normal registration, conflict reporting and rollback.
+    let setup = (|| -> Result<(HWND, WindowClassGuard), String> {
+        let module = unsafe { GetModuleHandleW(None) }.map_err(|error| {
+            t!("error-install-key-hook", detail = error.to_string()).to_string()
+        })?;
+        let sequence = CAPTURE_CLASS_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let class_name: Vec<u16> =
+            format!("autoMouseClickHotkeyCapture_{process_id}_{thread_id}_{sequence}\0")
+                .encode_utf16()
+                .collect();
+        let window_class = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(raw_input_wndproc),
+            hInstance: HINSTANCE(module.0),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: the class name and window procedure remain valid for the lifetime of the class.
+        if unsafe { RegisterClassExW(&window_class) } == 0 {
+            return Err(t!(
+                "error-install-key-hook",
+                detail = windows::core::Error::from_thread().to_string()
+            )
+            .to_string());
+        }
+        // From here on the class must be unregistered on every exit, including setup failures.
+        let class_guard = WindowClassGuard::new(class_name, HINSTANCE(module.0));
+        // SAFETY: all pointers are valid; the window is hidden and never shown.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_guard.wide_name(),
+                w!("autoMouseClick hotkey capture"),
+                WS_OVERLAPPED,
                 0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(HINSTANCE(module.0)),
+                None,
             )
         }
-    });
-    let hook = match installed {
-        Ok(hook) => hook,
+        .map_err(|error| t!("error-install-key-hook", detail = error.to_string()).to_string())?;
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: window,
+        };
+        // SAFETY: the device array and target window are valid for this call.
+        if let Err(error) = unsafe {
+            RegisterRawInputDevices(&[device], std::mem::size_of::<RAWINPUTDEVICE>() as u32)
+        } {
+            // SAFETY: `window` was created on this thread and no raw-input registration succeeded.
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(window);
+            }
+            return Err(t!("error-install-key-hook", detail = error.to_string()).to_string());
+        }
+        Ok((window, class_guard))
+    })();
+    let (window, class_guard) = match setup {
+        Ok(found) => found,
         Err(error) => {
-            HOOK_SINK.with(|sink| *sink.borrow_mut() = None);
-            // The startup handshake reports this failure directly; no state change needs a
-            // wake-up on top of the error reply.
+            RAW_SINK.with(|sink| *sink.borrow_mut() = None);
             guard.notify = false;
-            let _ = ready.send(Err(t!(
-                "error-install-key-hook",
-                detail = error.to_string()
-            )
-            .to_string()));
+            let _ = ready.send(Err(error));
             return;
         }
     };
-    let _hook_guard = HookGuard::new(hook_slot, hook);
+    let _window_guard = WindowGuard::new(window_slot, window, class_guard);
 
     if ready.send(Ok(thread_id)).is_err() {
-        // The UI gave up while the hook was being installed. Drop the guard to remove it.
-        HOOK_SINK.with(|sink| *sink.borrow_mut() = None);
+        // The UI gave up while the raw-input window was being created.
+        RAW_SINK.with(|sink| *sink.borrow_mut() = None);
         guard.notify = false;
         return;
     }
 
-    if run_message_loop(message, RECORDER_STOP_MESSAGE, |_| {}) == MessageLoopExit::StopMessage {
+    if run_raw_capture_loop(message, RECORDER_STOP_MESSAGE) == MessageLoopExit::StopMessage {
         guard.notify = false;
     }
 
-    HOOK_SINK.with(|sink| *sink.borrow_mut() = None);
-    // Dropping the hook guard removes the hook. The running guard clears the running flag and,
-    // on an unexpected exit, wakes the UI so recording ends immediately and shows an error.
+    RAW_SINK.with(|sink| *sink.borrow_mut() = None);
+    // Dropping the window guard removes the raw-input registration and hidden window. The running
+    // guard clears the running flag and, on an unexpected exit, wakes the UI so recording ends
+    // immediately and shows an error.
 }
 
-/// Whether `window` belongs to this process. A hook callback runs on the capture thread, but the
-/// foreground window still identifies whether the user is interacting with this app.
+#[cfg(windows)]
+fn run_raw_capture_loop(
+    mut message: windows::Win32::UI::WindowsAndMessaging::MSG,
+    stop_message: u32,
+) -> MessageLoopExit {
+    use windows::Win32::System::Threading::Sleep;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PM_REMOVE, PeekMessageW, TranslateMessage, WM_QUIT,
+    };
+
+    loop {
+        let mut had_message = false;
+        // SAFETY: `message` is a valid MSG owned by this thread.
+        while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
+            had_message = true;
+            if message.message == stop_message {
+                return MessageLoopExit::StopMessage;
+            }
+            if message.message == WM_QUIT {
+                return MessageLoopExit::Quit;
+            }
+            // SAFETY: the message was retrieved for this thread.
+            unsafe {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        poll_physical_keys();
+        if !had_message {
+            // Raw input arrives as window messages. The polling pass only covers a main key
+            // consumed by another app's shortcut handler, so a short sleep is enough; spinning
+            // here burned a full CPU core for as long as a modifier was held.
+            // SAFETY: Sleep only yields this capture thread while waiting for input.
+            unsafe { Sleep(1) };
+        }
+    }
+}
+
+/// Whether `window` belongs to this process. Raw-input packets arrive on the capture thread, but
+/// the foreground window still identifies whether the user is interacting with this app.
 #[cfg(windows)]
 fn foreground_belongs_to_process(process_id: u32) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -696,90 +900,153 @@ fn foreground_belongs_to_process(process_id: u32) -> bool {
     foreground_process == process_id
 }
 
-/// Low-level keyboard hook callback. It reports each recordable main-key press together with the
-/// modifier state at that exact moment, and swallows keyboard events while recording so system
-/// shortcuts (Alt+F4, Alt+Tab, ...) and the app's own controls cannot react to the captured keys.
+/// Hidden window procedure receiving global raw keyboard input while recording.
 #[cfg(windows)]
-unsafe extern "system" fn keyboard_hook(
-    code: i32,
+unsafe extern "system" fn raw_input_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    message: u32,
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::LRESULT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        DefWindowProcW, PostQuitMessage, WM_DESTROY, WM_INPUT,
     };
 
-    if code < 0 {
-        // SAFETY: the documentation requires passing negative-code events to the next hook.
-        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    if message == WM_INPUT {
+        // SAFETY: WM_INPUT carries the HRAWINPUT handle in lparam.
+        let raw = windows::Win32::UI::Input::HRAWINPUT(lparam.0 as *mut core::ffi::c_void);
+        record_raw_keyboard_input(raw);
+        // SAFETY: DefWindowProcW handles cleanup for WM_INPUT.
+        return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
     }
+    if message == WM_DESTROY {
+        // SAFETY: PostQuitMessage has no preconditions.
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    // SAFETY: the window procedure forwards all other messages unchanged.
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
 
-    let message = wparam.0 as u32;
-    let key_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
-    let key_up = message == WM_KEYUP || message == WM_SYSKEYUP;
+/// Reads one raw-input packet and reports a new keyboard press to the recorder.
+#[cfg(windows)]
+fn record_raw_keyboard_input(raw_input: windows::Win32::UI::Input::HRAWINPUT) {
+    use windows::Win32::UI::Input::{
+        GetRawInputData, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+
+    let mut raw = RAWINPUT::default();
+    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+    // SAFETY: `raw` is a valid RAWINPUT buffer of `size` bytes.
+    let copied = unsafe {
+        GetRawInputData(
+            raw_input,
+            RID_INPUT,
+            Some(&mut raw as *mut RAWINPUT as *mut core::ffi::c_void),
+            &mut size,
+            std::mem::size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if copied == 0 || copied == u32::MAX || raw.header.dwType != RIM_TYPEKEYBOARD.0 {
+        return;
+    }
+    // SAFETY: the header identifies this packet as a keyboard event.
+    let keyboard = unsafe { raw.data.keyboard };
+    let virtual_key = keyboard.VKey;
+    if virtual_key == 0 {
+        return;
+    }
+    let key_down = keyboard.Message == WM_KEYDOWN || keyboard.Message == WM_SYSKEYDOWN;
+    let key_up = keyboard.Message == WM_KEYUP || keyboard.Message == WM_SYSKEYUP;
     if !key_down && !key_up {
-        // SAFETY: forward non-key events unchanged.
-        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+        return;
     }
 
-    // SAFETY: for a low-level keyboard hook with code >= 0, lparam points to a valid
-    // KBDLLHOOKSTRUCT for the duration of this callback.
-    let keyboard = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    let virtual_key = u16::try_from(keyboard.vkCode).ok();
+    handle_raw_key_event(virtual_key, key_down);
+}
 
-    // Once focus has moved to another application (mouse click on another window), never record
-    // or swallow its keyboard input even if this frame has not yet cancelled the recording.
-    // The shared `capturing` flag lets the UI stop swallowing immediately when recording ends,
-    // even if a stuck capture thread has to be detached.
-    let swallow = HOOK_SINK
-        .try_with(|sink| {
-            let Ok(mut sink) = sink.try_borrow_mut() else {
-                return false;
-            };
-            let Some(sink) = sink.as_mut() else {
-                return false;
-            };
-            let ours = foreground_belongs_to_process(sink.process_id);
-            let capturing = ours && sink.capturing.load(Ordering::Acquire);
-            let Some(virtual_key) = virtual_key else {
-                return key_down && capturing;
-            };
+#[cfg(windows)]
+fn handle_raw_key_event(virtual_key: u16, key_down: bool) {
+    let _ = RAW_SINK.try_with(|sink| {
+        let Ok(mut sink) = sink.try_borrow_mut() else {
+            return;
+        };
+        let Some(sink) = sink.as_mut() else {
+            return;
+        };
+        handle_sink_key(sink, virtual_key, key_down);
+    });
+}
 
-            // Track physical modifier transitions even while another app has focus, so a
-            // modifier held or released outside this window does not leave a stale flag when
-            // focus returns. Only keys pressed inside this app are reported as recordings.
-            sink.modifiers.update(virtual_key, key_down);
-            if key_down {
-                let (is_new_press, swallow) = sink.presses.press(virtual_key, capturing, ours);
-                if is_new_press && capturing && is_reportable_virtual_key(virtual_key) {
-                    let event = RawKeyEvent {
-                        virtual_key,
-                        ctrl: sink.modifiers.ctrl(),
-                        alt: sink.modifiers.alt(),
-                        shift: sink.modifiers.shift(),
-                    };
-                    let _ = sink.sender.send(event);
-                    sink.waker.wake();
-                }
-                swallow
-            } else {
-                // Only swallow the matching key-up for a key-down that was actually swallowed.
-                // Keys already held before recording started keep their normal key-up, so the
-                // foreground window cannot be left with a stuck modifier.
-                sink.presses.release(virtual_key, ours)
-            }
-        })
-        .unwrap_or(false);
-
-    if swallow {
-        // Swallow key events while recording, including modifier keys and matching key-ups, so
-        // system shortcuts (Alt+F4, Alt+Tab, ...) and the app's controls cannot react.
-        LRESULT(1)
+#[cfg(windows)]
+fn handle_sink_key(sink: &mut RawSink, virtual_key: u16, key_down: bool) {
+    let recording = sink.capturing.load(Ordering::Acquire);
+    let ours = foreground_belongs_to_process(sink.process_id);
+    sink.modifiers.update(virtual_key, key_down);
+    let capturing = update_chord_and_capture(
+        &mut sink.chord_in_progress,
+        virtual_key,
+        key_down,
+        recording,
+        ours,
+        sink.modifiers,
+    );
+    if key_down {
+        let (is_new_press, _) = sink.presses.press(virtual_key, capturing);
+        if is_new_press && capturing && is_reportable_virtual_key(virtual_key) {
+            let event = RawKeyEvent {
+                virtual_key,
+                ctrl: sink.modifiers.ctrl(),
+                alt: sink.modifiers.alt(),
+                shift: sink.modifiers.shift(),
+            };
+            let _ = sink.sender.send(event);
+            sink.waker.wake();
+            // The captured main key completes this chord. Any further key pressed after focus
+            // moved away belongs to the other application, not to this recording.
+            sink.chord_in_progress = false;
+        }
     } else {
-        // SAFETY: forward events for other applications unchanged.
-        unsafe { CallNextHookEx(None, code, wparam, lparam) }
+        let _ = sink.presses.release(virtual_key);
     }
+}
+
+/// Polls the physical key state as a fallback while a modifier chord is in progress. Some
+/// shortcut handlers (for example a system hotkey owned by another application) consume the
+/// main key-down before it reaches raw input, while its modifier key-downs and key-up still do.
+/// Reading the OS key state catches that main key without relying on a low-level hook callback.
+#[cfg(windows)]
+fn poll_physical_keys() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+
+    let _ = RAW_SINK.try_with(|sink| {
+        let Ok(mut sink) = sink.try_borrow_mut() else {
+            return;
+        };
+        let Some(sink) = sink.as_mut() else {
+            return;
+        };
+        if !sink.capturing.load(Ordering::Acquire)
+            || (!sink.modifiers.ctrl()
+                && !sink.modifiers.alt()
+                && !sink.modifiers.shift()
+                && !sink.chord_in_progress)
+        {
+            return;
+        }
+        for virtual_key in 0x08..=0xFEu16 {
+            // SAFETY: GetAsyncKeyState takes a plain virtual-key code.
+            let down = unsafe { (GetAsyncKeyState(i32::from(virtual_key)) as u16) & 0x8000 != 0 };
+            let tracked = sink.presses.down.contains(&virtual_key);
+            if down != tracked {
+                handle_sink_key(sink, virtual_key, down);
+            }
+        }
+    });
 }
 
 fn virtual_key(key: KeyCode) -> Option<u16> {

@@ -12,7 +12,7 @@ const LANGUAGE_SWITCH_WIDTH: f32 = 62.0;
 /// double click does not maximize the window.
 ///
 /// Returns whether the language switch was clicked this frame.
-pub fn show(ui: &mut Ui<'_>, theme: &Theme, save_error: Option<&str>) -> bool {
+pub fn show(ui: &mut Ui<'_>, theme: &Theme) -> bool {
     let mut language_changed = false;
     ui.container(
         Style::row()
@@ -56,13 +56,6 @@ pub fn show(ui: &mut Ui<'_>, theme: &Theme, save_error: Option<&str>) -> bool {
         }
 
         ui.row().gap(2).items_center().children(|ui| {
-            if let Some(error) = save_error {
-                ui.icon(IconName::Alert)
-                    .size(16)
-                    .text_color(theme.warning)
-                    .tooltip(error);
-            }
-
             if ui
                 .button(i18n::switch_label())
                 .ghost()
