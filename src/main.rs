@@ -96,6 +96,9 @@ impl SaveState {
 
 struct AutoMouseClick {
     config: ClickConfig,
+    /// The active interface language, kept in sync with the title-bar switch so persistence
+    /// checks do not have to allocate the tag every frame.
+    language: Option<String>,
     calendar_armed: bool,
     automation: Automation,
     hotkeys: Option<HotkeyService>,
@@ -124,6 +127,7 @@ impl AutoMouseClick {
         let settings = settings.with_active_language();
         Self {
             config: settings.config.clone(),
+            language: settings.language.clone(),
             calendar_armed: false,
             automation: Automation::new(),
             hotkeys: None,
@@ -234,42 +238,39 @@ impl AutoMouseClick {
     fn handle_report(&mut self, report: JobReport) {
         let logging = self.job_logging;
         self.job_logging = false;
-        if let Some(error) = report.error {
-            if logging {
+        let log_line = logging.then(|| match (&report.error, report.cancelled) {
+            (Some(error), _) => {
                 let outcome = if report.cancelled {
                     "stopped"
                 } else {
                     "failed"
                 };
-                let line = format!(
+                format!(
                     "job {outcome} completed={} error={}",
                     report.completed,
-                    action_log::quote(&error)
-                );
-                self.log_line(&line);
+                    action_log::quote(error)
+                )
             }
+            (None, true) if report.launch_pending => {
+                format!(
+                    "job stopped completed={} launch_pending=true",
+                    report.completed
+                )
+            }
+            (None, true) => format!("job stopped completed={}", report.completed),
+            (None, false) => format!("job finished completed={}", report.completed),
+        });
+        if let Some(line) = log_line {
+            self.log_line(&line);
+        }
+        if let Some(error) = report.error {
             self.notify(error);
         } else if report.cancelled {
-            if logging {
-                let line = if report.launch_pending {
-                    format!(
-                        "job stopped completed={} launch_pending=true",
-                        report.completed
-                    )
-                } else {
-                    format!("job stopped completed={}", report.completed)
-                };
-                self.log_line(&line);
-            }
             self.notify_kind(
                 notification::NotificationKind::Info,
                 stopped_notice(&report),
             );
         } else {
-            if logging {
-                let line = format!("job finished completed={}", report.completed);
-                self.log_line(&line);
-            }
             self.notify_kind(
                 notification::NotificationKind::Success,
                 finished_notice(report.mode, report.completed),
@@ -374,8 +375,12 @@ impl AutoMouseClick {
         if self.hotkey_recorder.is_recording() || self.config.hotkey == Hotkey::RecordCustom {
             return None;
         }
-        let settings = Settings::current(&self.config);
-        if self.save.last_saved.same_persisted(&settings) {
+        let language = self.language.as_deref();
+        if self
+            .save
+            .last_saved
+            .matches_persisted(&self.config, language)
+        {
             // Returning to the saved settings clears any failed attempt, so changing back to the
             // same unsaved value later is allowed to try again.
             self.save.clear_failure();
@@ -385,7 +390,7 @@ impl AutoMouseClick {
             .save
             .last_save_attempt
             .as_ref()
-            .is_some_and(|attempt| attempt.same_persisted(&settings))
+            .is_some_and(|attempt| attempt.matches_persisted(&self.config, language))
             && self
                 .save
                 .save_retry_at
@@ -393,6 +398,10 @@ impl AutoMouseClick {
         {
             return None;
         }
+        let settings = Settings {
+            config: self.config.clone(),
+            language: self.language.clone(),
+        };
         self.save.last_save_attempt = Some(settings.clone());
         self.save.save_retry_at = None;
         self.save.save_retry_timer_failed = false;
@@ -535,7 +544,9 @@ impl App for AutoMouseClick {
                             .overflow_hidden(),
                     )
                     .children(|ui| {
-                        title_bar::show(ui, &theme, self.save.save_error.as_deref());
+                        if title_bar::show(ui, &theme, self.save.save_error.as_deref()) {
+                            self.language = cpui::i18n::language();
+                        }
 
                         ui.container(Style::row().w_fill().h(1).bg(theme::DIVIDER));
 
@@ -665,30 +676,35 @@ fn finished_notice(mode: ScriptMode, completed: u64) -> String {
 /// English keys rather than localized labels, so the log file does not change with the interface
 /// language.
 fn job_start_log_line(config: &ClickConfig) -> String {
+    use std::fmt::Write;
+
     let mut line = format!("job started mode={}", config.script_mode.setting_value());
     if config.uses_timing() {
-        line.push_str(&format!(
+        let _ = write!(
+            line,
             " interval_ms={} count={} jitter={}",
             config.interval, config.click_count, config.random_jitter
-        ));
+        );
     }
     match config.script_mode {
         ScriptMode::LaunchProgram => {
-            line.push_str(&format!(
+            let _ = write!(
+                line,
                 " path={}",
                 action_log::quote(config.program_path.trim())
-            ));
+            );
         }
         ScriptMode::Custom => {
-            line.push_str(&format!(
+            let _ = write!(
+                line,
                 " script={}",
                 action_log::quote(config.script_file.trim())
-            ));
+            );
         }
         _ => {}
     }
     if let (Some(date), Some(time)) = (config.trigger_date, config.trigger_time) {
-        line.push_str(&format!(" schedule=\"{date} {time}\""));
+        let _ = write!(line, " schedule=\"{date} {time}\"");
     }
     line
 }

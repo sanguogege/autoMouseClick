@@ -493,3 +493,22 @@ fn a_log_write_failure_is_reported_once() {
             .starts_with("Could not write the action log")
     );
 }
+
+#[test]
+fn every_script_mode_renders_offscreen() {
+    let _language = crate::test_support::english();
+    let mut target = cpui::Offscreen::new(WINDOW_WIDTH, WINDOW_HEIGHT, 1.0).unwrap();
+    let mut ctx = cpui::Context::new(theme::app_theme());
+    for mode in crate::config::SCRIPT_MODES {
+        let mut app = app(ClickConfig {
+            script_mode: mode,
+            ..ClickConfig::default()
+        });
+        // Keep the render pass from touching the OS global hotkey registration.
+        app.hotkey_unavailable = true;
+        app.hotkey_requested = Some(app.config.hotkey);
+        let output = ctx.frame(&mut target, &mut app);
+        assert!(output.drawn, "{mode:?} did not draw");
+        assert!(!output.quit);
+    }
+}

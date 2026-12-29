@@ -262,22 +262,22 @@ pub enum Hotkey {
     RecordCustom,
 }
 
-/// Single source of truth for the fixed presets: their enum value, display label and key.
-pub(crate) const PRESET_HOTKEYS: [(Hotkey, &str, Key); 14] = [
-    (Hotkey::F1, "F1", Key::F1),
-    (Hotkey::F2, "F2", Key::F2),
-    (Hotkey::F3, "F3", Key::F3),
-    (Hotkey::F4, "F4", Key::F4),
-    (Hotkey::F5, "F5", Key::F5),
-    (Hotkey::F6, "F6", Key::F6),
-    (Hotkey::F7, "F7", Key::F7),
-    (Hotkey::F8, "F8", Key::F8),
-    (Hotkey::F9, "F9", Key::F9),
-    (Hotkey::F10, "F10", Key::F10),
-    (Hotkey::F11, "F11", Key::F11),
-    (Hotkey::F12, "F12", Key::F12),
-    (Hotkey::Home, "Home", Key::Home),
-    (Hotkey::End, "End", Key::End),
+/// Single source of truth for the fixed presets: their enum value, display label and virtual key.
+pub(crate) const PRESET_HOTKEYS: [(Hotkey, &str, u16); 14] = [
+    (Hotkey::F1, "F1", 0x70),
+    (Hotkey::F2, "F2", 0x71),
+    (Hotkey::F3, "F3", 0x72),
+    (Hotkey::F4, "F4", 0x73),
+    (Hotkey::F5, "F5", 0x74),
+    (Hotkey::F6, "F6", 0x75),
+    (Hotkey::F7, "F7", 0x76),
+    (Hotkey::F8, "F8", 0x77),
+    (Hotkey::F9, "F9", 0x78),
+    (Hotkey::F10, "F10", 0x79),
+    (Hotkey::F11, "F11", 0x7A),
+    (Hotkey::F12, "F12", 0x7B),
+    (Hotkey::Home, "Home", 0x24),
+    (Hotkey::End, "End", 0x23),
 ];
 
 impl Hotkey {
@@ -298,14 +298,14 @@ impl Hotkey {
             Self::Custom(combo) => Some(combo),
             Self::RecordCustom => None,
             preset => {
-                let (_, _, key) = PRESET_HOTKEYS
+                let (_, _, virtual_key) = PRESET_HOTKEYS
                     .into_iter()
                     .find(|(hotkey, _, _)| *hotkey == preset)?;
                 Some(KeyCombo {
                     ctrl: false,
                     alt: false,
                     shift: false,
-                    virtual_key: named_key_virtual_key(key)?,
+                    virtual_key,
                 })
             }
         }
@@ -314,17 +314,13 @@ impl Hotkey {
     /// The selection matching a registered combination: a fixed preset when one uses the same
     /// key, otherwise a recorded custom combination.
     pub fn from_combo(combo: KeyCombo) -> Self {
+        if combo.ctrl || combo.alt || combo.shift {
+            return Self::Custom(combo);
+        }
         PRESET_HOTKEYS
             .into_iter()
-            .find_map(|(hotkey, _, key)| {
-                let virtual_key = named_key_virtual_key(key)?;
-                let preset = KeyCombo {
-                    ctrl: false,
-                    alt: false,
-                    shift: false,
-                    virtual_key,
-                };
-                (combo == preset).then_some(hotkey)
+            .find_map(|(hotkey, _, virtual_key)| {
+                (combo.virtual_key == virtual_key).then_some(hotkey)
             })
             .unwrap_or(Self::Custom(combo))
     }
@@ -452,16 +448,9 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn current(config: &ClickConfig) -> Self {
-        Self {
-            config: config.clone(),
-            language: cpui::i18n::language(),
-        }
-    }
-
-    /// Compares only the values that [`Self::to_text`] persists.
-    pub fn same_persisted(&self, other: &Self) -> bool {
-        self.language == other.language && self.config.same_persisted(&other.config)
+    /// Compares the persisted values against a config and language without cloning either.
+    pub fn matches_persisted(&self, config: &ClickConfig, language: Option<&str>) -> bool {
+        self.language.as_deref() == language && self.config.same_persisted(config)
     }
 
     /// Fills in the active interface language when an existing file had no language entry, so a
@@ -495,6 +484,8 @@ impl Settings {
         let Ok(text) = fs::read_to_string(path) else {
             return settings;
         };
+        // Windows editors may save UTF-8 with a byte-order mark; it is not part of the first key.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {

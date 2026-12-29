@@ -25,7 +25,7 @@ pub(crate) enum NotificationKind {
 }
 
 /// One queued notification, before it becomes the active one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Notice {
     pub(crate) message: String,
     pub(crate) kind: NotificationKind,

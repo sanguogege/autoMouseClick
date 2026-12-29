@@ -8,6 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 #[cfg(windows)]
 use std::sync::mpsc::Receiver;
 
+/// How long stopping a worker thread may wait before the UI gives up and detaches it.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long starting a worker thread may wait for it to report ready before aborting it.
+#[cfg(windows)]
+pub const START_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Waits up to `timeout` for `thread` to finish and joins it when it does. Returns `false` when
 /// the thread is still running at the deadline; its handle is then dropped and the thread is
 /// detached so the UI thread never blocks indefinitely on a stuck worker.
@@ -35,6 +42,53 @@ pub fn post_thread_message(thread_id: u32, message: u32) -> Result<(), String> {
     // SAFETY: posting a plain message to a thread id has no pointer preconditions.
     unsafe { PostThreadMessageW(thread_id, message, WPARAM(0), LPARAM(0)) }
         .map_err(|error| error.to_string())
+}
+
+/// Creates the current thread's message queue so posted messages and low-level hook callbacks
+/// can be delivered before its message loop starts.
+#[cfg(windows)]
+pub fn create_thread_queue() -> windows::Win32::UI::WindowsAndMessaging::MSG {
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_NOREMOVE, PeekMessageW};
+
+    let mut message = MSG::default();
+    // SAFETY: `message` is valid for the call; no window is needed to create a thread queue.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+    }
+    message
+}
+
+/// Why [`run_message_loop`] exited.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageLoopExit {
+    /// The caller posted the stop message.
+    StopMessage,
+    /// `WM_QUIT` or a message retrieval error.
+    Quit,
+}
+
+/// Pumps the current thread's message queue until `stop_message` arrives or retrieval ends.
+/// Other messages are handed to `on_message`.
+#[cfg(windows)]
+pub fn run_message_loop(
+    mut message: windows::Win32::UI::WindowsAndMessaging::MSG,
+    stop_message: u32,
+    mut on_message: impl FnMut(&windows::Win32::UI::WindowsAndMessaging::MSG),
+) -> MessageLoopExit {
+    use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
+
+    loop {
+        // SAFETY: `message` is a valid MSG and this thread owns its message queue.
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if result.0 == 0 || result.0 == -1 {
+            return MessageLoopExit::Quit;
+        }
+        if message.message == stop_message {
+            return MessageLoopExit::StopMessage;
+        }
+        on_message(&message);
+    }
 }
 
 /// Why a worker thread did not report its id before the startup deadline.

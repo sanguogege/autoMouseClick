@@ -110,7 +110,7 @@ fn dropping_the_writer_drains_queued_lines_before_returning() {
 fn a_full_queue_is_rejected_without_blocking_the_caller() {
     let _language = crate::test_support::english();
     let path = PathBuf::from("unused/actions.log");
-    let (command_sender, _commands) = mpsc::sync_channel::<Command>(QUEUE_CAPACITY);
+    let (command_sender, _commands) = mpsc::sync_channel::<String>(QUEUE_CAPACITY);
     let (_result_sender, results) = mpsc::channel();
     let log = ActionLog {
         path,

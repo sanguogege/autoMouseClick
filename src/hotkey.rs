@@ -14,18 +14,13 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 use cpui::{Waker, t};
 
 use crate::config::KeyCombo;
-
-/// How long stopping an old listener may wait before the UI gives up and detaches it.
-const STOP_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// How long starting a new listener may wait for it to report ready before aborting it.
+use crate::threading::STOP_TIMEOUT;
 #[cfg(windows)]
-const START_TIMEOUT: Duration = Duration::from_secs(1);
+use crate::threading::{MessageLoopExit, START_TIMEOUT, create_thread_queue, run_message_loop};
 
 pub struct HotkeyService {
     requested: Option<KeyCombo>,
@@ -344,9 +339,7 @@ fn listener(
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, WM_HOTKEY,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY;
 
     // MOD_NOREPEAT prevents one held key or held combination from toggling repeatedly.
     let mut modifiers = MOD_NOREPEAT;
@@ -363,11 +356,7 @@ fn listener(
 
     // Create this thread's message queue before reporting the thread id, so the UI thread can
     // always post STOP_MESSAGE even if registration fails a moment later.
-    let mut message = MSG::default();
-    // SAFETY: `message` is valid for the call; no window is needed to create a thread queue.
-    unsafe {
-        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
-    }
+    let message = create_thread_queue();
 
     let mut guard = ListenerGuard {
         running,
@@ -402,21 +391,14 @@ fn listener(
         return;
     }
 
-    loop {
-        // SAFETY: `message` is a valid MSG and this thread owns its message queue.
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        if result.0 == 0 || result.0 == -1 {
-            // WM_QUIT or a message retrieval error.
-            break;
-        }
-        if message.message == STOP_MESSAGE {
-            guard.notify = false;
-            break;
-        }
+    let exit = run_message_loop(message, STOP_MESSAGE, |message| {
         if message.message == WM_HOTKEY && message.wParam.0 == HOTKEY_ID as usize {
             let _ = press_sender.send(());
             waker.wake();
         }
+    });
+    if exit == MessageLoopExit::StopMessage {
+        guard.notify = false;
     }
 
     // Dropping the guard unregisters on this thread, clears the running flag and, for an

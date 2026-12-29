@@ -21,7 +21,7 @@ fn recorder_with_raw_channel() -> (HotkeyRecorder, mpsc::Sender<RawKeyEvent>) {
     let mut recorder = HotkeyRecorder::default();
     recorder.start(Hotkey::F1);
     let (sender, receiver) = mpsc::channel();
-    recorder.raw_events = Some(receiver);
+    recorder.key_events = Some(receiver);
     (recorder, sender)
 }
 
@@ -144,7 +144,7 @@ fn raw_key_state_captures_ctrl_alt_even_with_empty_cpui_input() {
     let (mut recorder, sender) = recorder_with_raw_channel();
     sender.send(raw_key(0x4B, true, true, false)).unwrap();
 
-    // This is the situation reproduced with a real Ctrl+Alt+K press: the poller sees it,
+    // This is the situation reproduced with a real Ctrl+Alt+K press: the capture sees it,
     // while CPUI's Input has no shortcut and no text.
     let event = recorder.handle_input(&Input::default());
     assert_eq!(event, RecordEvent::Recorded(combo(true, true, false, 0x4B)));
@@ -174,7 +174,7 @@ fn raw_plain_key_keeps_recording_and_raw_escape_cancels() {
 
 #[cfg(windows)]
 #[test]
-fn key_poller_watches_main_keys_but_never_modifier_keys() {
+fn key_capture_watches_main_keys_but_never_modifier_keys() {
     assert!(is_reportable_virtual_key(0x4B)); // K
     assert!(is_reportable_virtual_key(VK_ESCAPE));
     // Unsupported keys must still be reported so the UI can say they are not supported.
@@ -249,17 +249,17 @@ fn capture_thread_installs_the_hook_and_stops_on_request() {
         .start_with_capture(Hotkey::F1, Waker::new(|| {}))
         .unwrap();
     assert!(recorder.is_recording());
-    assert!(recorder.poller.is_some());
-    let poller = recorder.poller.as_ref().unwrap();
-    let capturing = Arc::clone(&poller.capturing);
-    let hook = Arc::clone(&poller.hook);
+    assert!(recorder.capture.is_some());
+    let capture = recorder.capture.as_ref().unwrap();
+    let capturing = Arc::clone(&capture.capturing);
+    let hook = Arc::clone(&capture.hook);
     assert!(capturing.load(Ordering::Acquire));
     assert_ne!(hook.load(Ordering::Acquire), 0);
 
     // Cancelling finishes the recording, disables the hook immediately and joins the thread.
     assert_eq!(recorder.cancel(), Some(Hotkey::F1));
     assert!(!recorder.is_recording());
-    assert!(recorder.poller.is_none());
+    assert!(recorder.capture.is_none());
     assert!(!capturing.load(Ordering::Acquire));
     assert_eq!(hook.load(Ordering::Acquire), 0);
 }
@@ -297,7 +297,7 @@ fn a_capture_thread_that_exited_reports_an_interruption() {
     while !thread.is_finished() {
         thread::yield_now();
     }
-    recorder.poller = Some(PollThread {
+    recorder.capture = Some(CaptureThread {
         thread_id: 0,
         running: Arc::new(AtomicBool::new(false)),
         capturing: Arc::new(AtomicBool::new(false)),
@@ -311,7 +311,7 @@ fn a_capture_thread_that_exited_reports_an_interruption() {
         RecordEvent::Interrupted(hotkey, _) if hotkey == previous
     ));
     assert!(!recorder.is_recording());
-    assert!(recorder.poller.is_none());
+    assert!(recorder.capture.is_none());
 }
 
 #[cfg(windows)]

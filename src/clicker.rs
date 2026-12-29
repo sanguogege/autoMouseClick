@@ -25,7 +25,7 @@ const JITTER_SPAN: f64 = 0.4;
 
 /// A snapshot of everything a worker needs. Changing the controls after Start does not alter
 /// the job that is already running.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ClickTask {
     pub mode: ScriptMode,
     pub interval: Duration,
@@ -104,7 +104,7 @@ impl ClickTask {
 }
 
 /// What a finished worker tells the interface thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct JobReport {
     /// The mode the job ran in; the interface uses it to word its completion notice correctly.
     pub mode: ScriptMode,
@@ -178,10 +178,13 @@ impl Default for Automation {
     }
 }
 
-fn drain_reports(events: &Receiver<JobReport>, reports: &mut Vec<JobReport>) {
+/// Drains the report channel, keeping the newest report (only one job runs at a time).
+fn latest_report(events: &Receiver<JobReport>) -> Option<JobReport> {
+    let mut latest = None;
     while let Ok(report) = events.try_recv() {
-        reports.push(report);
+        latest = Some(report);
     }
+    latest
 }
 
 impl Automation {
@@ -249,50 +252,49 @@ impl Automation {
     /// Collects a finished worker, if there is one, and joins its thread. Call this in
     /// `App::update`, which is where the worker's waker brings us.
     pub fn poll(&mut self) -> Option<JobReport> {
-        let mut reports = Vec::new();
-        drain_reports(&self.events, &mut reports);
+        let mut report = latest_report(&self.events);
 
         // A worker that panicked or otherwise exited without sending a report must not leave
         // the app stuck in the "running" state. The normal report is sent before the thread
         // finishes, so checking the channel again after seeing a finished thread avoids a race.
-        if reports.is_empty()
+        if report.is_none()
             && let Some(job) = self.job.as_ref()
             && job.thread.as_ref().is_some_and(JoinHandle::is_finished)
         {
-            let late = self.events.try_recv().ok();
-            reports.push(late.unwrap_or_else(|| {
+            report = Some(self.events.try_recv().ok().unwrap_or_else(|| {
                 JobReport::failed(job.mode, 0, t!("error-worker-stopped").to_string())
             }));
         }
 
-        if reports.is_empty() {
-            return None;
-        }
+        report.as_ref()?;
         self.finish_job();
-        reports.pop()
+        report
     }
 
     /// Cancels an active job, waits for its worker to finish, and returns its final report.
     /// Used at application shutdown so a running job still gets its stop line in the action log.
     pub fn shutdown(&mut self) -> Option<JobReport> {
-        let mut reports = Vec::new();
-        drain_reports(&self.events, &mut reports);
+        let mut report = latest_report(&self.events);
         if let Some(mut job) = self.job.take() {
             let mode = job.mode;
             drop(job.cancel.take());
             if let Some(thread) = job.thread.take() {
                 let _ = thread.join();
             }
-            drain_reports(&self.events, &mut reports);
-            if reports.is_empty() {
-                reports.push(JobReport::failed(
+            // A report collected before joining must not be replaced: the job may have
+            // finished and sent it before shutdown ran, with the UI simply not having polled
+            // yet. Only fall back to a failure when no report arrived at all.
+            if let Some(final_report) = latest_report(&self.events) {
+                report = Some(final_report);
+            } else if report.is_none() {
+                report = Some(JobReport::failed(
                     mode,
                     0,
                     t!("error-worker-stopped").to_string(),
                 ));
             }
         }
-        reports.pop()
+        report
     }
 
     fn finish_job(&mut self) {
@@ -384,8 +386,8 @@ fn execute_with(backend: &dyn Backend, task: ClickTask, cancel: &Receiver<()>) -
         }
         ScriptMode::ScrollUp => run_repeated(backend, Repeat::Wheel(WHEEL_DELTA), &task, cancel),
         ScriptMode::ScrollDown => run_repeated(backend, Repeat::Wheel(-WHEEL_DELTA), &task, cancel),
-        ScriptMode::LeftHold => run_hold(backend, MouseButton::Left, cancel),
-        ScriptMode::RightHold => run_hold(backend, MouseButton::Right, cancel),
+        ScriptMode::LeftHold => run_hold(backend, mode, MouseButton::Left, cancel),
+        ScriptMode::RightHold => run_hold(backend, mode, MouseButton::Right, cancel),
         ScriptMode::LaunchProgram => match backend.launch_program(task.program_path.trim(), cancel)
         {
             LaunchOutcome::Started => JobReport::finished(mode, 1),
@@ -456,12 +458,12 @@ fn run_repeated(
 
 /// Press and hold until stopped, then always release. Like the original tool, a long press runs
 /// until Stop is pressed; the click count and interval do not apply to this mode.
-fn run_hold(backend: &dyn Backend, button: MouseButton, cancel: &Receiver<()>) -> JobReport {
-    let mode = if button == MouseButton::Left {
-        ScriptMode::LeftHold
-    } else {
-        ScriptMode::RightHold
-    };
+fn run_hold(
+    backend: &dyn Backend,
+    mode: ScriptMode,
+    button: MouseButton,
+    cancel: &Receiver<()>,
+) -> JobReport {
     if is_cancelled(cancel) {
         return JobReport::cancelled(mode, 0);
     }
@@ -849,7 +851,13 @@ fn wait_for_launch(cancel: &Receiver<()>, result: &Receiver<Result<(), String>>)
             return match result.try_recv() {
                 Ok(Ok(())) => LaunchOutcome::Started,
                 Ok(Err(error)) => LaunchOutcome::Failed(error),
-                Err(_) => LaunchOutcome::Cancelled,
+                // Empty means the shell call is still pending and cannot be revoked.
+                Err(mpsc::TryRecvError::Empty) => LaunchOutcome::Cancelled,
+                // Disconnected means the helper exited without reporting, which is a failure
+                // rather than a launch that may still complete.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    LaunchOutcome::Failed(t!("error-launch-thread-stopped").to_string())
+                }
             };
         }
         match result.recv_timeout(LAUNCH_POLL_INTERVAL) {

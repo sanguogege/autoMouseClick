@@ -73,11 +73,16 @@ impl Script {
                 continue;
             }
 
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            let command = parts[0];
+            let mut tokens = line.split_whitespace();
+            let command = tokens.next().expect("trimmed line is not empty");
+            let supplied = tokens.clone().count();
             if command.eq_ignore_ascii_case("repeat") {
-                expect_arity(&parts, 2, line_number)?;
-                let times = parse_number::<u32>(parts[1], line_number, "script-what-repeat-count")?;
+                expect_token_count(command, line_number, supplied, 1)?;
+                let times = parse_number::<u32>(
+                    tokens.next().expect("arity checked"),
+                    line_number,
+                    "script-what-repeat-count",
+                )?;
                 if times == 0 {
                     return Err(line_error(
                         line_number,
@@ -106,7 +111,7 @@ impl Script {
             }
 
             if command.eq_ignore_ascii_case("end") {
-                expect_arity(&parts, 1, line_number)?;
+                expect_token_count(command, line_number, supplied, 0)?;
                 let Some(frame) = open_repeats.pop() else {
                     return Err(line_error(
                         line_number,
@@ -137,7 +142,7 @@ impl Script {
                 continue;
             }
 
-            let step = parse_command(&parts, line_number)?;
+            let step = parse_command(command, tokens, supplied, line_number)?;
             add_step(
                 &mut root,
                 &mut root_lines,
@@ -382,30 +387,80 @@ struct Frame {
     lines: Vec<StepLine>,
 }
 
-fn parse_command(parts: &[&str], line_number: usize) -> Result<Step, String> {
-    let command = parts[0].to_ascii_lowercase();
+fn parse_command(
+    command_token: &str,
+    mut args: std::str::SplitWhitespace<'_>,
+    supplied: usize,
+    line_number: usize,
+) -> Result<Step, String> {
+    let command = command_token.to_ascii_lowercase();
     match command.as_str() {
         "delay" => {
-            expect_arity(parts, 2, line_number)?;
-            let millis = parse_number::<u64>(parts[1], line_number, "script-what-delay")?;
+            expect_token_count(command_token, line_number, supplied, 1)?;
+            let millis = parse_number::<u64>(
+                args.next().expect("arity checked"),
+                line_number,
+                "script-what-delay",
+            )?;
             Ok(Step::Delay(Duration::from_millis(millis)))
         }
         "move" => {
-            expect_arity(parts, 3, line_number)?;
-            Ok(Step::MoveTo {
-                x: parse_number::<i32>(parts[1], line_number, "script-what-x")?,
-                y: parse_number::<i32>(parts[2], line_number, "script-what-y")?,
-            })
+            expect_token_count(command_token, line_number, supplied, 2)?;
+            let x = parse_number::<i32>(
+                args.next().expect("arity checked"),
+                line_number,
+                "script-what-x",
+            )?;
+            let y = parse_number::<i32>(
+                args.next().expect("arity checked"),
+                line_number,
+                "script-what-y",
+            )?;
+            Ok(Step::MoveTo { x, y })
         }
-        "left_click" => no_arg(parts, line_number, Step::Click(MouseButton::Left)),
-        "right_click" => no_arg(parts, line_number, Step::Click(MouseButton::Right)),
-        "left_down" => no_arg(parts, line_number, Step::Press(MouseButton::Left)),
-        "left_up" => no_arg(parts, line_number, Step::Release(MouseButton::Left)),
-        "right_down" => no_arg(parts, line_number, Step::Press(MouseButton::Right)),
-        "right_up" => no_arg(parts, line_number, Step::Release(MouseButton::Right)),
+        "left_click" => no_arg(
+            command_token,
+            line_number,
+            supplied,
+            Step::Click(MouseButton::Left),
+        ),
+        "right_click" => no_arg(
+            command_token,
+            line_number,
+            supplied,
+            Step::Click(MouseButton::Right),
+        ),
+        "left_down" => no_arg(
+            command_token,
+            line_number,
+            supplied,
+            Step::Press(MouseButton::Left),
+        ),
+        "left_up" => no_arg(
+            command_token,
+            line_number,
+            supplied,
+            Step::Release(MouseButton::Left),
+        ),
+        "right_down" => no_arg(
+            command_token,
+            line_number,
+            supplied,
+            Step::Press(MouseButton::Right),
+        ),
+        "right_up" => no_arg(
+            command_token,
+            line_number,
+            supplied,
+            Step::Release(MouseButton::Right),
+        ),
         "scroll_up" | "scroll_down" => {
-            expect_arity(parts, 2, line_number)?;
-            let notches = parse_number::<u32>(parts[1], line_number, "script-what-scroll-amount")?;
+            expect_token_count(command_token, line_number, supplied, 1)?;
+            let notches = parse_number::<u32>(
+                args.next().expect("arity checked"),
+                line_number,
+                "script-what-scroll-amount",
+            )?;
             if notches == 0 {
                 return Err(line_error(
                     line_number,
@@ -427,7 +482,7 @@ fn parse_command(parts: &[&str], line_number: usize) -> Result<Step, String> {
         }
         _ => Err(line_error(
             line_number,
-            t!("script-unknown-command", command = parts[0]).to_string(),
+            t!("script-unknown-command", command = command_token).to_string(),
         )),
     }
 }
@@ -458,22 +513,25 @@ fn add_step(
     Ok(())
 }
 
-fn no_arg(parts: &[&str], line_number: usize, step: Step) -> Result<Step, String> {
-    expect_arity(parts, 1, line_number)?;
+fn no_arg(command: &str, line_number: usize, supplied: usize, step: Step) -> Result<Step, String> {
+    expect_token_count(command, line_number, supplied, 0)?;
     Ok(step)
 }
 
-fn expect_arity(parts: &[&str], expected: usize, line_number: usize) -> Result<(), String> {
-    if parts.len() == expected {
+fn expect_token_count(
+    command: &str,
+    line_number: usize,
+    supplied: usize,
+    wanted: usize,
+) -> Result<(), String> {
+    if supplied == wanted {
         return Ok(());
     }
-    let supplied = parts.len() - 1;
-    let wanted = expected - 1;
     Err(line_error(
         line_number,
         t!(
             "script-expects-args",
-            command = parts[0],
+            command = command,
             wanted = wanted,
             supplied = supplied
         )

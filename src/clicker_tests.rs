@@ -477,6 +477,19 @@ fn cancelling_ends_a_program_launch_wait_while_the_shell_call_is_still_pending()
 }
 
 #[test]
+fn cancelling_reports_a_lost_launch_thread_as_a_failure() {
+    let (cancel_sender, cancel) = mpsc::channel::<()>();
+    drop(cancel_sender);
+    let (result_sender, result) = mpsc::channel::<Result<(), String>>();
+    drop(result_sender);
+
+    assert!(matches!(
+        wait_for_launch(&cancel, &result),
+        LaunchOutcome::Failed(_)
+    ));
+}
+
+#[test]
 fn cancellation_before_start_dispatches_no_action_in_any_mode() {
     for mode in [
         ScriptMode::LeftClick,
@@ -558,7 +571,12 @@ fn a_hold_stopped_before_pressing_is_distinguishable_from_a_released_hold() {
         press_notify: Some(press_sender),
         ..FakeBackend::default()
     };
-    let after = run_hold(&backend, MouseButton::Left, &cancel_receiver);
+    let after = run_hold(
+        &backend,
+        ScriptMode::LeftHold,
+        MouseButton::Left,
+        &cancel_receiver,
+    );
     canceller.join().unwrap();
 
     assert!(after.cancelled);
@@ -583,6 +601,32 @@ fn shutdown_cancels_a_waiting_job_and_returns_its_report() {
     assert_eq!(report.mode, expected_mode);
     assert_eq!(report.completed, 0);
     assert!(report.cancelled);
+    assert!(report.error.is_none());
+}
+
+#[test]
+fn shutdown_keeps_a_report_sent_before_the_ui_polled() {
+    let mut automation = Automation::new();
+    let thread = thread::spawn(|| {});
+    while !thread.is_finished() {
+        thread::yield_now();
+    }
+    automation.job = Some(Job {
+        mode: ScriptMode::LeftClick,
+        cancel: None,
+        thread: Some(thread),
+    });
+    automation
+        .event_sender
+        .send(JobReport::finished(ScriptMode::LeftClick, 7))
+        .unwrap();
+
+    let report = automation
+        .shutdown()
+        .expect("shutdown should keep the worker's report");
+    assert!(!automation.is_active());
+    assert_eq!(report.completed, 7);
+    assert!(!report.cancelled);
     assert!(report.error.is_none());
 }
 

@@ -1,3 +1,5 @@
+use std::fmt;
+
 use cpui::{FileDialog, IconName, Response, Sizing, Style, Ui, t};
 
 use crate::calendar_popup;
@@ -132,6 +134,20 @@ fn handle_file_dialogs(ui: &mut Ui<'_>, config: &mut ClickConfig) {
     }
 }
 
+/// Formats a hotkey option label on demand, avoiding a heap `String` per option each frame.
+#[derive(Clone, Copy)]
+struct HotkeyLabel(Hotkey);
+
+impl fmt::Display for HotkeyLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Hotkey::Custom(combo) => write!(f, "{combo}"),
+            Hotkey::RecordCustom => write!(f, "{}", t!("hotkey-custom")),
+            preset => f.write_str(preset.label()),
+        }
+    }
+}
+
 /// Draws the four form rows and returns whether the Start/Stop button was clicked.
 fn show_form(
     ui: &mut Ui<'_>,
@@ -145,18 +161,23 @@ fn show_form(
     let target_field = config.target_field();
     let target_label_key = config.target_label_key();
     let uses_timing = config.uses_timing();
-    let script_modes: Vec<_> = SCRIPT_MODES
-        .into_iter()
-        .map(|mode| (mode, t!(mode.label_key())))
-        .collect();
-    let mut hotkey_options: Vec<(Hotkey, String)> = PRESET_HOTKEYS
-        .into_iter()
-        .map(|(hotkey, label, _)| (hotkey, label.to_owned()))
-        .collect();
-    if let Hotkey::Custom(combo) = config.hotkey {
-        hotkey_options.push((config.hotkey, combo.to_string()));
+    let script_modes: [(ScriptMode, _); SCRIPT_MODES.len()] = std::array::from_fn(|index| {
+        let mode = SCRIPT_MODES[index];
+        (mode, t!(mode.label_key()))
+    });
+    let mut hotkey_options = [(Hotkey::F1, HotkeyLabel(Hotkey::F1)); PRESET_HOTKEYS.len() + 2];
+    let mut option_count = 0;
+    for (hotkey, _, _) in PRESET_HOTKEYS {
+        hotkey_options[option_count] = (hotkey, HotkeyLabel(hotkey));
+        option_count += 1;
     }
-    hotkey_options.push((Hotkey::RecordCustom, t!("hotkey-custom").to_string()));
+    if matches!(config.hotkey, Hotkey::Custom(_)) {
+        hotkey_options[option_count] = (config.hotkey, HotkeyLabel(config.hotkey));
+        option_count += 1;
+    }
+    hotkey_options[option_count] = (Hotkey::RecordCustom, HotkeyLabel(Hotkey::RecordCustom));
+    option_count += 1;
+    let hotkey_options = &hotkey_options[..option_count];
     let mut start_clicked = false;
 
     ui.container(Style::column().w_fill().gap(FORM_ROW_GAP))
@@ -245,7 +266,7 @@ fn show_form(
                     .children(|ui| {
                         let hotkey_before = config.hotkey;
                         let hotkey_changed = ui
-                            .select(&mut config.hotkey, &hotkey_options)
+                            .select(&mut config.hotkey, hotkey_options)
                             .small()
                             .w(FIRST_COLUMN_WIDTH)
                             .aria_label(t!("hotkey"))

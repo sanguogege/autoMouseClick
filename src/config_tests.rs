@@ -181,6 +181,17 @@ fn settings_ignore_invalid_entries() {
 }
 
 #[test]
+fn settings_accept_a_utf8_bom_on_the_first_line() {
+    let dir = TempDir::new("settings-bom");
+    let path = dir.join("settings.ini");
+    fs::write(&path, "\u{feff}interval=321\nlog=true\n").unwrap();
+    let loaded = Settings::load_from(&path);
+
+    assert_eq!(loaded.config.interval, 321);
+    assert!(loaded.config.log);
+}
+
+#[test]
 fn custom_hotkeys_require_ctrl_or_alt_and_a_supported_main_key() {
     let valid = combo(true, false, true, 0x4B);
     assert_eq!(parse_hotkey("Custom:1:0:1:75"), Some(Hotkey::Custom(valid)));
@@ -219,8 +230,8 @@ fn persistence_comparison_ignores_the_trigger_fields() {
     let original = settings.clone();
     settings.config.trigger_date = Some(Date::new(2099, 1, 1).unwrap());
     settings.config.trigger_time = Some(Time::new(1, 2).unwrap());
-    assert!(settings.same_persisted(&original));
+    assert!(original.matches_persisted(&settings.config, settings.language.as_deref()));
 
     settings.config.interval += 1;
-    assert!(!settings.same_persisted(&original));
+    assert!(!original.matches_persisted(&settings.config, settings.language.as_deref()));
 }

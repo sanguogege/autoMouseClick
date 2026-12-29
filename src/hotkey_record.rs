@@ -23,18 +23,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use cpui::{Input, Key, KeyCode, Waker, t};
 
 use crate::config::{Hotkey, KeyCombo, is_supported_hotkey_key, named_key_virtual_key};
-
-/// How long stopping the capture thread may wait before the UI gives up and detaches it.
-const STOP_TIMEOUT: Duration = Duration::from_secs(1);
-
-/// How long starting a capture thread may wait for the hook to report ready.
+use crate::threading::STOP_TIMEOUT;
 #[cfg(windows)]
-const START_TIMEOUT: Duration = Duration::from_secs(1);
+use crate::threading::{MessageLoopExit, START_TIMEOUT, create_thread_queue, run_message_loop};
 
 /// A hint for the status line while recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,7 +59,7 @@ pub enum RecordEvent {
     Recorded(KeyCombo),
 }
 
-/// A real key transition reported by the Windows key-state poller.
+/// A real key transition reported by the Windows keyboard hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RawKeyEvent {
     virtual_key: u16,
@@ -73,7 +68,7 @@ struct RawKeyEvent {
     shift: bool,
 }
 
-struct PollThread {
+struct CaptureThread {
     #[cfg(windows)]
     thread_id: u32,
     #[cfg(windows)]
@@ -89,7 +84,7 @@ struct PollThread {
     thread: Option<JoinHandle<()>>,
 }
 
-impl PollThread {
+impl CaptureThread {
     #[cfg(windows)]
     fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
@@ -128,8 +123,8 @@ pub struct HotkeyRecorder {
     /// `Some(previous)` exactly while recording. `previous` is restored when Escape cancels.
     previous: Option<Hotkey>,
     hint: RecorderHint,
-    raw_events: Option<Receiver<RawKeyEvent>>,
-    poller: Option<PollThread>,
+    key_events: Option<Receiver<RawKeyEvent>>,
+    capture: Option<CaptureThread>,
 }
 
 impl Drop for HotkeyRecorder {
@@ -157,17 +152,17 @@ impl HotkeyRecorder {
 
     /// Enters recording mode using the real OS key state as well as CPUI's keyboard input.
     /// Used by the window; [`Self::start`] is the input-only version for the unit tests.
-    /// If the OS poller thread cannot start, recording is rolled back and the error is returned.
+    /// If the OS capture thread cannot start, recording is rolled back and the error is returned.
     pub fn start_with_capture(&mut self, previous: Hotkey, waker: Waker) -> Result<(), String> {
         self.start(previous);
 
         #[cfg(windows)]
         {
             let (sender, receiver) = mpsc::channel();
-            match spawn_key_poller(sender, waker) {
-                Ok(poller) => {
-                    self.raw_events = Some(receiver);
-                    self.poller = Some(poller);
+            match spawn_key_capture(sender, waker) {
+                Ok(capture) => {
+                    self.key_events = Some(receiver);
+                    self.capture = Some(capture);
                 }
                 Err(error) => {
                     self.finish();
@@ -189,13 +184,13 @@ impl HotkeyRecorder {
     }
 
     fn stop_listener(&mut self) {
-        if let Some(poller) = self.poller.take() {
-            poller.stop();
+        if let Some(capture) = self.capture.take() {
+            capture.stop();
         }
-        self.raw_events = None;
+        self.key_events = None;
     }
 
-    /// Leaves recording mode. Stops the Windows poller before dropping the receiver.
+    /// Leaves recording mode. Stops the Windows capture thread before dropping the receiver.
     fn finish(&mut self) {
         self.stop_listener();
         self.previous = None;
@@ -211,9 +206,9 @@ impl HotkeyRecorder {
 
         #[cfg(windows)]
         if self
-            .poller
+            .capture
             .as_ref()
-            .is_some_and(|poller| !poller.is_running())
+            .is_some_and(|capture| !capture.is_running())
         {
             self.finish();
             return RecordEvent::Interrupted(
@@ -225,13 +220,13 @@ impl HotkeyRecorder {
         // Real key state first: this is the path that catches Ctrl+Alt+key combinations CPUI does
         // not report. Keep the last non-terminal hint if a queued plain key is followed by another
         // key before the next frame.
-        let raw_events: Vec<RawKeyEvent> = self
-            .raw_events
+        let key_events: Vec<RawKeyEvent> = self
+            .key_events
             .as_ref()
             .map(|events| events.try_iter().collect())
             .unwrap_or_default();
         let mut raw_hint = None;
-        for raw in raw_events {
+        for raw in key_events {
             if raw.virtual_key == VK_ESCAPE {
                 self.finish();
                 return RecordEvent::Cancelled(previous);
@@ -539,7 +534,7 @@ fn unhook_installed(slot: &AtomicUsize) {
 }
 
 #[cfg(windows)]
-fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThread, String> {
+fn spawn_key_capture(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<CaptureThread, String> {
     let (ready_sender, ready) = mpsc::channel::<Result<u32, String>>();
     let running = Arc::new(AtomicBool::new(true));
     let capturing = Arc::new(AtomicBool::new(true));
@@ -582,7 +577,7 @@ fn spawn_key_poller(sender: Sender<RawKeyEvent>, waker: Waker) -> Result<PollThr
         crate::threading::StartError::Stopped => t!("error-recorder-thread-stopped").to_string(),
         crate::threading::StartError::TimedOut => t!("error-recorder-start-timeout").to_string(),
     })?;
-    Ok(PollThread {
+    Ok(CaptureThread {
         thread_id,
         running,
         capturing,
@@ -596,9 +591,7 @@ fn capture_keys(sender: Sender<RawKeyEvent>, waker: Waker, start: CaptureStart) 
     use windows::Win32::Foundation::HINSTANCE;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, SetWindowsHookExW, WH_KEYBOARD_LL,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{SetWindowsHookExW, WH_KEYBOARD_LL};
 
     let CaptureStart {
         ready,
@@ -611,11 +604,7 @@ fn capture_keys(sender: Sender<RawKeyEvent>, waker: Waker, start: CaptureStart) 
 
     // Create the thread's message queue first so the hook can deliver callbacks immediately and
     // the UI can post the stop message as soon as the thread reports its id.
-    let mut message = MSG::default();
-    // SAFETY: `message` is valid for the call and no window is needed to create a thread queue.
-    unsafe {
-        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
-    }
+    let message = create_thread_queue();
 
     let mut guard = RunningGuard {
         running,
@@ -659,6 +648,9 @@ fn capture_keys(sender: Sender<RawKeyEvent>, waker: Waker, start: CaptureStart) 
         Ok(hook) => hook,
         Err(error) => {
             HOOK_SINK.with(|sink| *sink.borrow_mut() = None);
+            // The startup handshake reports this failure directly; no state change needs a
+            // wake-up on top of the error reply.
+            guard.notify = false;
             let _ = ready.send(Err(t!(
                 "error-install-key-hook",
                 detail = error.to_string()
@@ -676,16 +668,8 @@ fn capture_keys(sender: Sender<RawKeyEvent>, waker: Waker, start: CaptureStart) 
         return;
     }
 
-    loop {
-        // SAFETY: `message` is a valid MSG and this thread owns the queue the hook posts to.
-        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        if result.0 == 0 || result.0 == -1 {
-            break;
-        }
-        if message.message == RECORDER_STOP_MESSAGE {
-            guard.notify = false;
-            break;
-        }
+    if run_message_loop(message, RECORDER_STOP_MESSAGE, |_| {}) == MessageLoopExit::StopMessage {
+        guard.notify = false;
     }
 
     HOOK_SINK.with(|sink| *sink.borrow_mut() = None);

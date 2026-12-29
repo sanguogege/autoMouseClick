@@ -10,7 +10,10 @@ const LANGUAGE_SWITCH_WIDTH: f32 = 62.0;
 ///
 /// Dragging is implemented on the title area itself instead of `Container::drag_window`, so a
 /// double click does not maximize the window.
-pub fn show(ui: &mut Ui<'_>, theme: &Theme, save_error: Option<&str>) {
+///
+/// Returns whether the language switch was clicked this frame.
+pub fn show(ui: &mut Ui<'_>, theme: &Theme, save_error: Option<&str>) -> bool {
+    let mut language_changed = false;
     ui.container(
         Style::row()
             .w_fill()
@@ -70,6 +73,7 @@ pub fn show(ui: &mut Ui<'_>, theme: &Theme, save_error: Option<&str>) {
             {
                 ui.set_language(i18n::other_language());
                 ui.set_title(t!("app-title"));
+                language_changed = true;
             }
 
             if ui
@@ -97,4 +101,5 @@ pub fn show(ui: &mut Ui<'_>, theme: &Theme, save_error: Option<&str>) {
             }
         });
     });
+    language_changed
 }
