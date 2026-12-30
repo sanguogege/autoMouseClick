@@ -1,9 +1,6 @@
-use std::fmt;
-
 use cpui::{FileDialog, IconName, Response, Sizing, Style, Ui, t};
 
 use crate::config::{ClickConfig, Hotkey, PRESET_HOTKEYS, SCRIPT_MODES, ScriptMode, TargetField};
-use crate::hotkey_record::{HotkeyRecorder, RecordEvent, RecorderHint};
 
 /// Horizontal gap between controls in a row.
 const COLUMN_GAP: f32 = 8.0;
@@ -28,29 +25,17 @@ const FORM_ROW_GAP: f32 = 12.0;
 /// divider in `main` separates the form from the window header.
 pub struct ConfigPanel;
 
-/// What the form reports back to the main window after one frame.
-pub struct PanelResponse {
-    pub start_clicked: bool,
-    /// An error raised while starting the recorder, routed through the main notice queue so
-    /// repeated failures are deduplicated with every other notification.
-    pub notice: Option<String>,
-}
-
 impl ConfigPanel {
     /// Draws the form and returns whether its Start/Stop button was clicked this frame.
     pub fn show(
         ui: &mut Ui<'_>,
         config: &mut ClickConfig,
-        recorder: &mut HotkeyRecorder,
         running: bool,
         hotkey_unavailable: bool,
-    ) -> PanelResponse {
+    ) -> bool {
         let theme = ui.theme();
-        let mut start_clicked = false;
-        let mut notice = None;
-
-        handle_recorder(ui, config, recorder, &mut notice);
         handle_file_dialogs(ui, config);
+        let mut start_clicked = false;
 
         ui.container(
             Style::column()
@@ -62,67 +47,10 @@ impl ConfigPanel {
                 .bg(theme.background),
         )
         .children(|ui| {
-            start_clicked = show_form(
-                ui,
-                config,
-                recorder,
-                running,
-                hotkey_unavailable,
-                &mut notice,
-            );
-            show_footer(ui, config, recorder);
+            start_clicked = show_form(ui, config, running, hotkey_unavailable);
+            show_footer(ui, config);
         });
-        PanelResponse {
-            start_clicked,
-            notice,
-        }
-    }
-}
-
-/// Cancels or consumes an active hotkey recording before the form is drawn.
-fn handle_recorder(
-    ui: &mut Ui<'_>,
-    config: &mut ClickConfig,
-    recorder: &mut HotkeyRecorder,
-    notice: &mut Option<String>,
-) {
-    // Finish a recording before drawing, so the select and Start button show the captured
-    // combination (or the restored previous choice) in this same frame. Recording starts
-    // later in the frame when the user picks Custom, so that click itself is not captured.
-    //
-    // Consume queued key events before checking focus. A global shortcut handled by another app
-    // can move focus away immediately after the key-down; the captured combination still has to
-    // reach the registration path so its conflict can be reported instead of being cancelled
-    // silently. Losing focus without a captured combination still cancels recording and restores
-    // the previous hotkey instead of capturing global key presses in the background.
-    if recorder.is_recording() {
-        let event = recorder.handle_input(ui.input());
-        apply_record_event(event, ui.window_focused(), recorder, config, notice);
-    }
-}
-
-/// Applies one recorder result to the form. Focus loss only cancels recording when no terminal
-/// event (recorded, cancelled or interrupted) was produced this frame.
-fn apply_record_event(
-    event: RecordEvent,
-    window_focused: bool,
-    recorder: &mut HotkeyRecorder,
-    config: &mut ClickConfig,
-    notice: &mut Option<String>,
-) {
-    match event {
-        RecordEvent::Cancelled(previous) => config.hotkey = previous,
-        RecordEvent::Interrupted(previous, error) => {
-            config.hotkey = previous;
-            *notice = Some(error);
-        }
-        RecordEvent::Recorded(combo) => config.hotkey = Hotkey::Custom(combo),
-        _ if !window_focused => {
-            if let Some(previous) = recorder.cancel() {
-                config.hotkey = previous;
-            }
-        }
-        _ => {}
+        start_clicked
     }
 }
 
@@ -136,28 +64,12 @@ fn handle_file_dialogs(ui: &mut Ui<'_>, config: &mut ClickConfig) {
     }
 }
 
-/// Formats a hotkey option label on demand, avoiding a heap `String` per option each frame.
-#[derive(Clone, Copy)]
-struct HotkeyLabel(Hotkey);
-
-impl fmt::Display for HotkeyLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
-            Hotkey::Custom(combo) => write!(f, "{combo}"),
-            Hotkey::RecordCustom => write!(f, "{}", t!("hotkey-custom")),
-            preset => f.write_str(preset.label()),
-        }
-    }
-}
-
 /// Draws the three form rows and returns whether the Start/Stop button was clicked.
 fn show_form(
     ui: &mut Ui<'_>,
     config: &mut ClickConfig,
-    recorder: &mut HotkeyRecorder,
     running: bool,
     hotkey_unavailable: bool,
-    notice: &mut Option<String>,
 ) -> bool {
     let theme = ui.theme();
     let target_field = config.target_field();
@@ -167,19 +79,10 @@ fn show_form(
         let mode = SCRIPT_MODES[index];
         (mode, t!(mode.label_key()))
     });
-    let mut hotkey_options = [(Hotkey::F1, HotkeyLabel(Hotkey::F1)); PRESET_HOTKEYS.len() + 2];
-    let mut option_count = 0;
-    for (hotkey, _) in PRESET_HOTKEYS {
-        hotkey_options[option_count] = (hotkey, HotkeyLabel(hotkey));
-        option_count += 1;
-    }
-    if matches!(config.hotkey, Hotkey::Custom(_)) {
-        hotkey_options[option_count] = (config.hotkey, HotkeyLabel(config.hotkey));
-        option_count += 1;
-    }
-    hotkey_options[option_count] = (Hotkey::RecordCustom, HotkeyLabel(Hotkey::RecordCustom));
-    option_count += 1;
-    let hotkey_options = &hotkey_options[..option_count];
+    let hotkey_options: [(Hotkey, &str); PRESET_HOTKEYS.len()] = std::array::from_fn(|index| {
+        let (hotkey, _) = PRESET_HOTKEYS[index];
+        (hotkey, hotkey.label())
+    });
     let mut start_clicked = false;
 
     ui.container(Style::column().w_fill().gap(FORM_ROW_GAP))
@@ -235,27 +138,12 @@ fn show_form(
                     .gap(COLUMN_GAP)
                     .items_center()
                     .children(|ui| {
-                        let hotkey_before = config.hotkey;
-                        let hotkey_changed = ui
-                            .select(&mut config.hotkey, hotkey_options)
+                        ui.select(&mut config.hotkey, &hotkey_options)
                             .small()
                             .w(FIRST_COLUMN_WIDTH)
-                            .aria_label(t!("hotkey"))
-                            .disabled(recorder.is_recording())
-                            .changed();
-                        if hotkey_changed
-                            && config.hotkey == Hotkey::RecordCustom
-                            && let Err(error) =
-                                recorder.start_with_capture(hotkey_before, ui.waker())
-                        {
-                            config.hotkey = hotkey_before;
-                            *notice = Some(error);
-                        }
+                            .aria_label(t!("hotkey"));
 
-                        let recording = recorder.is_recording();
-                        let label = if recording {
-                            t!("hotkey-recording-button").to_string()
-                        } else if running {
+                        let label = if running {
                             config.stop_button_label_when(!hotkey_unavailable)
                         } else {
                             config.start_button_label_when(!hotkey_unavailable)
@@ -266,7 +154,6 @@ fn show_form(
                             .small()
                             .icon(IconName::Play)
                             .w(SECOND_COLUMN_WIDTH)
-                            .disabled(recording)
                             .clicked();
                     });
             });
@@ -274,26 +161,12 @@ fn show_form(
     start_clicked
 }
 
-/// The footer holds one line: the recording hint while a combination is being captured,
-/// otherwise the custom-script timing hint or the random-jitter checkbox.
-fn show_footer(ui: &mut Ui<'_>, config: &mut ClickConfig, recorder: &HotkeyRecorder) {
+/// The footer holds one line: the custom-script timing hint or the random-jitter checkbox.
+fn show_footer(ui: &mut Ui<'_>, config: &mut ClickConfig) {
     let theme = ui.theme();
     let custom_script = config.script_mode == ScriptMode::Custom;
     let uses_timing = config.uses_timing();
-    if recorder.is_recording() {
-        let (hint_key, hint_color) = match recorder.hint() {
-            RecorderHint::NeedsModifier => ("hotkey-needs-modifier", theme.warning),
-            RecorderHint::UnsupportedKey => ("hotkey-unsupported", theme.danger),
-            RecorderHint::None => ("hotkey-recording", theme.muted_foreground),
-        };
-        ui.container(Style::row().w_fill().items_center())
-            .children(|ui| {
-                ui.text(t!(hint_key))
-                    .text_size(theme.font_size_sm)
-                    .text_color(hint_color)
-                    .truncate();
-            });
-    } else if custom_script {
+    if custom_script {
         ui.container(Style::row().w_fill().items_center())
             .children(|ui| {
                 ui.text(t!("script-timing-hint"))
@@ -430,7 +303,3 @@ fn short_path(path: &str) -> String {
     let suffix: String = path.chars().skip(count - tail).collect();
     format!("{prefix}…{suffix}")
 }
-
-#[cfg(test)]
-#[path = "config_panel_tests.rs"]
-mod tests;

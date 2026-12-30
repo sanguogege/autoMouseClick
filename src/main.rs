@@ -4,10 +4,8 @@ mod clicker;
 mod config;
 mod config_panel;
 mod hotkey;
-mod hotkey_record;
 mod i18n;
 mod input;
-mod keyboard_input;
 mod mouse_input;
 mod notification;
 mod script;
@@ -23,7 +21,6 @@ use crate::clicker::{Automation, JobReport};
 use crate::config::{ClickConfig, Hotkey, ScriptMode};
 use crate::config_panel::ConfigPanel;
 use crate::hotkey::HotkeyService;
-use crate::hotkey_record::HotkeyRecorder;
 
 /// The content area: the smallest size that fits the shared control grid and the widest label
 /// in either language. It stays fixed when the interface language changes.
@@ -53,7 +50,6 @@ struct AutoMouseClick {
     /// The last hotkey Windows actually registered. A failed change rolls back to this so the
     /// Start/Stop key keeps working.
     hotkey_working: Option<Hotkey>,
-    hotkey_recorder: HotkeyRecorder,
     /// Whether the selected hotkey is currently not registered. The form shows this persistently
     /// instead of continuing to advertise the key on the Start/Stop button.
     hotkey_unavailable: bool,
@@ -71,7 +67,6 @@ impl AutoMouseClick {
             hotkeys: None,
             hotkey_requested: None,
             hotkey_working: None,
-            hotkey_recorder: HotkeyRecorder::default(),
             hotkey_unavailable: false,
             pending_notice: None,
             active_notification: None,
@@ -153,12 +148,10 @@ impl AutoMouseClick {
     fn sync_hotkey(&mut self, waker: Waker) {
         let desired = self.config.hotkey;
         if self.hotkey_requested == Some(desired) {
-            // A recorded custom entry is the placeholder for "no global hotkey while
-            // recording", and `hotkey_unavailable` means the last registration attempt failed
-            // and is deliberately not retried every frame. Otherwise the listener thread is
-            // expected to be alive; if it ended on its own, fall through and register again.
-            let satisfied = desired == Hotkey::RecordCustom
-                || self.hotkey_unavailable
+            // `hotkey_unavailable` means the last registration attempt failed and is
+            // deliberately not retried every frame. Otherwise the listener thread is expected
+            // to be alive; if it ended on its own, fall through and register again.
+            let satisfied = self.hotkey_unavailable
                 || self.hotkeys.as_ref().is_some_and(HotkeyService::has_active);
             if satisfied {
                 return;
@@ -168,25 +161,20 @@ impl AutoMouseClick {
         let service = self
             .hotkeys
             .get_or_insert_with(|| HotkeyService::new(waker.clone()));
-        // RecordCustom resolves to None, which suspends global hotkeys until a combination has
-        // been captured or Escape restores the previous choice.
         match service.rebind(desired.key_combo()) {
             Ok(()) => {
                 let recovered = self.hotkey_unavailable;
                 self.hotkey_unavailable = false;
                 self.hotkey_requested = Some(desired);
-                if desired != Hotkey::RecordCustom {
-                    self.hotkey_working = Some(desired);
-                }
+                self.hotkey_working = Some(desired);
                 if recovered {
                     waker.wake();
                 }
             }
             Err(error) => {
-                // The service may have restored the previously registered key, including the
-                // key that was suspended while recording the failed combination. Ask the
+                // The service may have restored the previously registered key. Ask the
                 // service what is really registered instead of assuming the fallback worked.
-                let restored = service.active_combo().map(Hotkey::from_combo);
+                let restored = service.active_combo().and_then(Hotkey::from_combo);
                 self.handle_hotkey_rebind_error(desired, error, restored);
                 waker.wake();
             }
@@ -211,7 +199,7 @@ impl AutoMouseClick {
             self.hotkey_requested = Some(restored);
             self.notify(format!(
                 "{error} {}",
-                t!("hotkey-error-restored", hotkey = restored.display_label())
+                t!("hotkey-error-restored", hotkey = restored.label())
             ));
         } else {
             // Nothing is registered now. Keep the key the next Start/Stop click will retry
@@ -237,7 +225,7 @@ impl AutoMouseClick {
             .to_string();
             let unavailable = t!(
                 "hotkey-unavailable",
-                hotkey = self.config.hotkey.display_label(),
+                hotkey = self.config.hotkey.label(),
                 action = action
             )
             .to_string();
@@ -250,7 +238,6 @@ impl App for AutoMouseClick {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let theme = theme::app_theme();
         let mut start_clicked = false;
-        let mut panel_notice = None;
 
         // The window itself is transparent. The card is smaller than this root so its shadow
         // has room to spread outside the card without being clipped.
@@ -297,23 +284,16 @@ impl App for AutoMouseClick {
 
                         ui.container(Style::row().w_fill().h(1).bg(theme::DIVIDER));
 
-                        let response = ConfigPanel::show(
+                        start_clicked = ConfigPanel::show(
                             ui,
                             &mut self.config,
-                            &mut self.hotkey_recorder,
                             self.automation.is_active(),
                             self.hotkey_unavailable,
                         );
-                        start_clicked = response.start_clicked;
-                        panel_notice = response.notice;
                     });
                 });
             });
         });
-
-        if let Some(message) = panel_notice {
-            self.notify(message);
-        }
 
         let waker = ui.waker();
         if start_clicked {

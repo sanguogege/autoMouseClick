@@ -5,8 +5,8 @@
 //! waits on its message queue and wakes the app through a [`Waker`]. A new selection stops the
 //! old listener (which unregisters its key) before a new one is created.
 //!
-//! The service accepts any [`KeyCombo`], so presets and user-recorded combinations go through
-//! the same registration path. Passing `None` suspends it while the interface is recording.
+//! The service accepts any [`KeyCombo`], so every preset hotkey goes through the same
+//! registration path.
 
 use std::sync::Arc;
 #[cfg(windows)]
@@ -23,10 +23,6 @@ use crate::threading::{STOP_TIMEOUT, WorkerThread};
 
 pub struct HotkeyService {
     requested: Option<KeyCombo>,
-    /// The key that was registered before `rebind(None)` suspended global hotkeys for
-    /// recording. Remembered so a failed custom registration can still restore the key that
-    /// worked before recording started; cleared once any key registers successfully.
-    suspended: Option<KeyCombo>,
     active: Option<Active>,
     /// Listeners that did not exit within the stop timeout. Until their `running` flag clears,
     /// they may still own their registration, so the same combination must not be rebound yet.
@@ -59,52 +55,32 @@ impl HotkeyService {
     pub fn new(waker: Waker) -> Self {
         Self {
             requested: None,
-            suspended: None,
             active: None,
             stalled: Vec::new(),
             waker,
         }
     }
 
-    /// Makes `combo` the active global hotkey, or suspends global hotkeys when it is `None`.
-    /// Rebinding is synchronous so an error can be shown immediately, and so the previous key is
-    /// unregistered before the new one is tried. If the new key cannot be registered, the
-    /// previously requested key is restored when possible.
-    pub fn rebind(&mut self, combo: Option<KeyCombo>) -> Result<(), String> {
+    /// Makes `combo` the active global hotkey. Rebinding is synchronous so an error can be shown
+    /// immediately, and so the previous key is unregistered before the new one is tried. If the
+    /// new key cannot be registered, the previously requested key is restored when possible.
+    pub fn rebind(&mut self, combo: KeyCombo) -> Result<(), String> {
         // A listener can end without anyone asking it to (a message-loop error, for example).
         // Forget such a registration before the equality check below would mistake it for live.
         self.forget_finished_listener();
         self.prune_stalled();
-        if self.requested == combo && (combo.is_none() || self.active.is_some()) {
+        if self.requested == Some(combo) && self.active.is_some() {
             return Ok(());
         }
         // Refuse a combination that a detached listener may still own before tearing down the
         // key that is currently working. The working listener must survive a rejected rebind.
-        if let Some(combo) = combo
-            && self.is_stalled(combo)
-        {
-            // Nothing is registered right now (for example after recording suspended the
-            // previous key). Restore that suspended key so a rejected selection does not leave
-            // the service without its working fallback.
-            if self.active.is_none() {
-                self.restore_fallback(self.suspended, combo);
-            }
+        if self.is_stalled(combo) {
             return Err(t!("error-hotkey-listener-stuck", combo = combo.to_string()).to_string());
         }
 
         let previous = self.requested;
         self.stop_active();
         self.requested = None;
-        // While recording, `requested` is `None`, so remember the key that was active before
-        // suspension as the fallback for a failed custom registration.
-        let fallback = previous.or(self.suspended);
-
-        let Some(combo) = combo else {
-            if let Some(previous) = previous {
-                self.suspended = Some(previous);
-            }
-            return Ok(());
-        };
 
         #[cfg(windows)]
         {
@@ -112,11 +88,10 @@ impl HotkeyService {
                 Ok(active) => {
                     self.active = Some(active);
                     self.requested = Some(combo);
-                    self.suspended = None;
                     Ok(())
                 }
                 Err(error) => {
-                    self.restore_fallback(fallback, combo);
+                    self.restore_fallback(previous, combo);
                     Err(error)
                 }
             }
@@ -124,7 +99,7 @@ impl HotkeyService {
 
         #[cfg(not(windows))]
         {
-            let _ = (combo, fallback);
+            let _ = (combo, previous);
             Err(t!("error-hotkeys-windows-only").to_string())
         }
     }
@@ -142,7 +117,6 @@ impl HotkeyService {
         if let Ok(active) = spawn_listener(fallback, self.waker.clone()) {
             self.active = Some(active);
             self.requested = Some(fallback);
-            self.suspended = None;
         }
         #[cfg(not(windows))]
         let _ = fallback;
@@ -165,9 +139,9 @@ impl HotkeyService {
         self.active.as_ref().is_some_and(Active::is_running)
     }
 
-    /// The combination currently registered with Windows, if any. When a rebind fails after a
-    /// recording was suspended, this is the key the service restored, which can differ from the
-    /// selection the form tried to register.
+    /// The combination currently registered with Windows, if any. When a rebind fails, this is
+    /// the key the service restored, which can differ from the selection the form tried to
+    /// register.
     pub fn active_combo(&self) -> Option<KeyCombo> {
         self.has_active().then_some(self.requested).flatten()
     }
@@ -291,7 +265,6 @@ fn spawn_listener(combo: KeyCombo, waker: Waker) -> Result<Active, String> {
         START_TIMEOUT,
         STOP_MESSAGE,
         "hotkey listener",
-        || {},
     )
     .map_err(|error| match error {
         crate::threading::StartError::Failed(error) => error,

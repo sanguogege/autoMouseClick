@@ -1,4 +1,4 @@
-//! Small thread helpers shared by the hotkey listener and the key recorder.
+//! Small thread helpers for the hotkey listener.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,8 +10,8 @@ use std::sync::atomic::AtomicU32;
 #[cfg(windows)]
 use std::sync::mpsc::Receiver;
 
-/// A spawned worker thread with its stop message and running flag, shared by the hotkey listener
-/// and the key recorder. `running` is cleared by the worker itself right before it exits.
+/// A spawned worker thread with its stop message and running flag. `running` is cleared by the
+/// worker itself right before it exits.
 pub struct WorkerThread {
     pub thread_id: u32,
     pub running: Arc<AtomicBool>,
@@ -149,10 +149,8 @@ pub enum StartError {
 
 /// Waits for a newly spawned worker to publish its thread id. On any failure the thread is
 /// joined with the same timeout; a timed-out worker is canceled, asked to quit its message loop
-/// when its id is already known, and given one last chance to exit. `on_timeout` releases
-/// resources the caller owns (such as an installed hook) before the final join.
+/// when its id is already known, and given one last chance to exit.
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
 pub fn await_worker_start(
     thread: JoinHandle<()>,
     ready: Receiver<Result<u32, String>>,
@@ -161,7 +159,6 @@ pub fn await_worker_start(
     timeout: Duration,
     stop_message: u32,
     worker_name: &str,
-    on_timeout: impl FnOnce(),
 ) -> Result<(u32, JoinHandle<()>), StartError> {
     // Readiness and cleanup share one deadline: callers on the UI thread never wait longer
     // than `timeout` even when the worker hangs after it has been asked to stop.
@@ -190,7 +187,6 @@ pub fn await_worker_start(
             if thread_id != 0 {
                 let _ = post_thread_message(thread_id, stop_message);
             }
-            on_timeout();
             if !join_with_timeout(thread, deadline.saturating_duration_since(Instant::now())) {
                 eprintln!(
                     "The {worker_name} did not become ready within {timeout:?}; detaching it"

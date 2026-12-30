@@ -1,5 +1,4 @@
 use super::*;
-use crate::test_support::combo;
 
 #[test]
 fn defaults_match_the_mockup() {
@@ -34,17 +33,6 @@ fn start_button_follows_the_selected_hotkey() {
     assert_eq!(config.stop_button_label_when(true), "Stop (F2)");
     assert_eq!(config.start_button_label_when(false), "Start");
     assert_eq!(config.stop_button_label_when(false), "Stop");
-
-    let custom = combo(true, true, false, 0x4B);
-    config.hotkey = Hotkey::Custom(custom);
-    assert_eq!(config.start_button_label_when(true), "Start (Ctrl+Alt+K)");
-    assert_eq!(config.stop_button_label_when(true), "Stop (Ctrl+Alt+K)");
-    assert_eq!(t!("hotkey-custom").to_string(), "Custom");
-
-    assert!(cpui::i18n::set_language("zh-CN"));
-    assert_eq!(config.start_button_label_when(true), "开始 (Ctrl+Alt+K)");
-    assert_eq!(config.stop_button_label_when(true), "停止 (Ctrl+Alt+K)");
-    assert_eq!(t!("hotkey-custom").to_string(), "自定义");
 }
 
 #[test]
@@ -77,27 +65,10 @@ fn target_field_follows_the_script_mode() {
 }
 
 #[test]
-fn custom_hotkeys_require_ctrl_or_alt_and_a_supported_main_key() {
-    assert!(combo(true, false, true, 0x4B).is_valid());
-    assert!(combo(false, true, false, 0x7B).is_valid());
-
-    for invalid in [
-        combo(false, false, false, 0x41), // bare letter
-        combo(false, false, true, 0x41),  // Shift-only letter
-        combo(true, false, false, 0x10),  // modifier as the main key
-        combo(true, false, false, 0x1B),  // Escape is reserved for cancelling recording
-        combo(true, false, false, 0xFF),  // unsupported virtual key
-        combo(true, false, false, 0),     // missing key
-    ] {
-        assert!(!invalid.is_valid(), "{invalid:?}");
-    }
-}
-
-#[test]
 fn hotkeys_are_recovered_from_their_registered_combination() {
-    let f5 = Hotkey::F5.key_combo().unwrap();
-    assert_eq!(Hotkey::from_combo(f5), Hotkey::F5);
+    let f5 = Hotkey::F5.key_combo();
+    assert_eq!(Hotkey::from_combo(f5), Some(Hotkey::F5));
 
-    let custom = combo(true, true, false, 0x4B);
-    assert_eq!(Hotkey::from_combo(custom), Hotkey::Custom(custom));
+    let modified = crate::test_support::combo(true, false, false, 0x74);
+    assert_eq!(Hotkey::from_combo(modified), None);
 }

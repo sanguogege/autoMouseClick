@@ -1,28 +1,19 @@
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::cell::Cell;
 
 use super::*;
-use crate::keyboard_input::parse_key;
 use crate::test_support::TempDir;
 
 #[derive(Default)]
 struct FakeBackend {
     press_attempts: Cell<u32>,
     release_attempts: Cell<u32>,
-    key_down_attempts: Cell<u32>,
-    key_up_attempts: Cell<u32>,
     wheel_attempts: Cell<u32>,
     move_attempts: Cell<u32>,
     left_down: Cell<bool>,
     right_down: Cell<bool>,
-    keys_down: RefCell<BTreeSet<Key>>,
-    key_events: RefCell<Vec<String>>,
     fail_press: Cell<bool>,
     fail_releases_remaining: Cell<u32>,
-    fail_key_down: Cell<bool>,
-    fail_key_ups_remaining: Cell<u32>,
     press_notify: Option<Sender<()>>,
-    key_down_notify: Option<Sender<()>>,
 }
 
 impl FakeBackend {
@@ -34,14 +25,12 @@ impl FakeBackend {
     }
 
     fn is_stuck(&self) -> bool {
-        self.left_down.get() || self.right_down.get() || !self.keys_down.borrow().is_empty()
+        self.left_down.get() || self.right_down.get()
     }
 
     fn total_actions(&self) -> u32 {
         self.press_attempts.get()
             + self.release_attempts.get()
-            + self.key_down_attempts.get()
-            + self.key_up_attempts.get()
             + self.wheel_attempts.get()
             + self.move_attempts.get()
     }
@@ -68,35 +57,6 @@ impl Backend for FakeBackend {
             return Err("fake release failure".to_owned());
         }
         self.button(button).set(false);
-        Ok(())
-    }
-
-    fn key_down(&self, key: Key) -> Result<(), String> {
-        self.key_down_attempts.set(self.key_down_attempts.get() + 1);
-        if self.fail_key_down.get() {
-            return Err("fake key down failure".to_owned());
-        }
-        self.key_events
-            .borrow_mut()
-            .push(format!("down {}", key.name()));
-        self.keys_down.borrow_mut().insert(key);
-        if let Some(notify) = &self.key_down_notify {
-            let _ = notify.send(());
-        }
-        Ok(())
-    }
-
-    fn key_up(&self, key: Key) -> Result<(), String> {
-        self.key_up_attempts.set(self.key_up_attempts.get() + 1);
-        let remaining = self.fail_key_ups_remaining.get();
-        if remaining > 0 {
-            self.fail_key_ups_remaining.set(remaining - 1);
-            return Err("fake key up failure".to_owned());
-        }
-        self.key_events
-            .borrow_mut()
-            .push(format!("up {}", key.name()));
-        self.keys_down.borrow_mut().remove(&key);
         Ok(())
     }
 
@@ -252,7 +212,6 @@ fn script_loops_execute_and_count_their_nested_commands() {
     assert!(result.is_ok());
     assert_eq!(completed, 1 + 3 + 2 * 2);
     assert!(!held.any_button());
-    assert!(!held.any_key());
 }
 
 #[test]
@@ -381,182 +340,30 @@ fn a_hold_stopped_before_pressing_is_distinguishable_from_a_released_hold() {
 }
 
 #[test]
-fn keyboard_script_presses_and_releases_keys_in_order() {
-    let script = Script::parse("key_down ctrl\nkey_press c\nkey_up ctrl").unwrap();
-    let (_sender, cancel) = mpsc::channel::<()>();
-    let backend = FakeBackend::default();
-    let mut task = task(ScriptMode::Custom);
-    task.script = Some(script);
-
-    let report = execute_with(&backend, task, &cancel);
-
-    assert_eq!(report.completed, 3);
-    assert!(report.error.is_none());
-    assert!(!report.cancelled);
-    assert_eq!(
-        *backend.key_events.borrow(),
-        vec!["down ctrl", "down c", "up c", "up ctrl"]
-    );
-    assert!(!backend.is_stuck());
-}
-
-#[test]
-fn cancelling_a_keyboard_script_releases_held_keys() {
-    let script = Script::parse("key_down ctrl\ndelay 60000").unwrap();
-    let (press_sender, press_receiver) = mpsc::channel();
-    let (sender, cancel) = mpsc::channel::<()>();
-    let worker = thread::spawn(move || {
-        let backend = FakeBackend {
-            key_down_notify: Some(press_sender),
-            ..FakeBackend::default()
-        };
-        let mut task = task(ScriptMode::Custom);
-        task.script = Some(script);
-        let report = execute_with(&backend, task, &cancel);
-        (
-            report,
-            backend.is_stuck(),
-            backend.key_events.borrow().clone(),
-        )
-    });
-
-    press_receiver.recv_timeout(Duration::from_secs(1)).unwrap();
-    drop(sender);
-    let (report, stuck, events) = worker.join().unwrap();
-
-    assert!(report.cancelled);
-    assert!(report.error.is_none());
-    assert_eq!(report.completed, 1);
-    assert!(!stuck);
-    assert_eq!(events, vec!["down ctrl", "up ctrl"]);
-}
-
-#[test]
-fn a_failed_key_release_is_retried_and_cleaned_up() {
+fn release_errors_are_reported_with_mode_appropriate_wording() {
     let _language = crate::test_support::english();
-    let script = Script::parse("key_down ctrl\nkey_up ctrl").unwrap();
-    let (_sender, cancel) = mpsc::channel::<()>();
-    let backend = FakeBackend {
-        fail_key_ups_remaining: Cell::new(1),
-        ..FakeBackend::default()
-    };
-    let mut task = task(ScriptMode::Custom);
-    task.script = Some(script);
-
-    let report = execute_with(&backend, task, &cancel);
-
-    assert!(report.error.is_some());
-    assert!(!report.cancelled);
-    assert_eq!(report.completed, 1);
-    assert_eq!(backend.key_down_attempts.get(), 1);
-    assert_eq!(backend.key_up_attempts.get(), 2);
-    assert!(!backend.is_stuck());
-}
-
-#[test]
-fn a_failed_key_press_release_is_cleaned_up_and_reported() {
-    let _language = crate::test_support::english();
-    let script = Script::parse("key_press c").unwrap();
-    let (_sender, cancel) = mpsc::channel::<()>();
-    let backend = FakeBackend {
-        fail_key_ups_remaining: Cell::new(1),
-        ..FakeBackend::default()
-    };
-    let mut task = task(ScriptMode::Custom);
-    task.script = Some(script);
-
-    let report = execute_with(&backend, task, &cancel);
-
-    assert!(report.error.is_some());
-    assert_eq!(report.completed, 0);
-    assert_eq!(backend.key_down_attempts.get(), 1);
-    assert_eq!(backend.key_up_attempts.get(), 2);
-    assert!(!backend.is_stuck());
-}
-
-#[test]
-fn held_keys_are_released_in_reverse_press_order() {
-    let backend = FakeBackend::default();
-    let mut held = HeldInput::new(&backend);
-    held.press_key(parse_key("ctrl").unwrap()).unwrap();
-    held.press_key(parse_key("shift").unwrap()).unwrap();
-
-    assert!(held.release_all().key.is_none());
-
-    assert_eq!(
-        *backend.key_events.borrow(),
-        vec!["down ctrl", "down shift", "up shift", "up ctrl"]
-    );
-    assert!(!backend.is_stuck());
-}
-
-#[test]
-fn a_release_failure_is_retried_once_before_reporting() {
-    let backend = FakeBackend {
-        fail_key_ups_remaining: Cell::new(1),
-        ..FakeBackend::default()
-    };
-    let mut held = HeldInput::new(&backend);
-    held.press_key(parse_key("ctrl").unwrap()).unwrap();
-
-    assert!(held.release_all().key.is_none());
-    assert_eq!(backend.key_up_attempts.get(), 2);
-    assert!(!backend.is_stuck());
-}
-
-#[test]
-fn combined_release_errors_are_merged_without_repeating_each_detail() {
-    let _language = crate::test_support::english();
-    let errors = |button: Option<&str>, key: Option<&str>| ReleaseErrors {
-        button: button.map(str::to_owned),
-        key: key.map(str::to_owned),
-    };
-    let both = combine_errors(
-        FailureKind::Finished,
-        errors(Some("button detail"), Some("key detail")),
-    );
-    assert_eq!(
-        both.as_deref(),
-        Some("Could not release a held mouse button or key: button detail / key detail")
-    );
-
-    let button_only = combine_errors(FailureKind::Finished, errors(Some("button detail"), None));
+    let button_only = combine_errors(FailureKind::Finished, Some("button detail".to_owned()));
     assert_eq!(
         button_only.as_deref(),
         Some("Could not release a held mouse button: button detail")
     );
 
-    let key_only = combine_errors(FailureKind::Finished, errors(None, Some("key detail")));
+    let stopped = combine_errors(FailureKind::Stopped, Some("button detail".to_owned()));
     assert_eq!(
-        key_only.as_deref(),
-        Some("Could not release a held key: key detail")
+        stopped.as_deref(),
+        Some("Could not release a held mouse button after Stop: button detail")
     );
 
-    assert_eq!(
-        combine_errors(FailureKind::Finished, ReleaseErrors::default()),
-        None
+    let failed = combine_errors(
+        FailureKind::Failed("primary error"),
+        Some("button detail".to_owned()),
     );
-}
-
-#[test]
-fn a_script_ending_with_a_held_key_releases_it_and_reports_the_error() {
-    let _language = crate::test_support::english();
-    let script = Script::parse("key_down ctrl").unwrap();
-    let (_sender, cancel) = mpsc::channel::<()>();
-    let backend = FakeBackend::default();
-    let mut task = task(ScriptMode::Custom);
-    task.script = Some(script);
-
-    let report = execute_with(&backend, task, &cancel);
-
     assert_eq!(
-        report.error.as_deref(),
-        Some("The script ended with keys still held (ctrl). Add the matching key_up commands.")
+        failed.as_deref(),
+        Some("primary error Also, a held mouse button could not be released: button detail")
     );
-    assert_eq!(report.completed, 1);
-    assert!(!report.cancelled);
-    assert!(!backend.is_stuck());
-    assert_eq!(*backend.key_events.borrow(), vec!["down ctrl", "up ctrl"]);
+
+    assert_eq!(combine_errors(FailureKind::Finished, None), None);
 }
 
 #[test]
