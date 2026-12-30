@@ -42,7 +42,7 @@ impl Drop for TempDir {
     }
 }
 
-/// Builds a custom hotkey combination for tests.
+/// Builds a hotkey key combination for tests.
 pub(crate) fn combo(ctrl: bool, alt: bool, shift: bool, virtual_key: u16) -> KeyCombo {
     KeyCombo {
         ctrl,

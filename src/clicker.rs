@@ -12,9 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cpui::{Waker, t};
 
 use crate::config::{ClickConfig, ScriptMode};
-use crate::keyboard_input::{self, Key};
 use crate::mouse_input::{self, MouseButton, WHEEL_DELTA};
-use crate::script::{ButtonState, KeyState, Node, Script, Step};
+use crate::script::{ButtonState, Node, Script, Step};
 
 /// Windows' 0.8–1.2 interval multiplier for Random jitter.
 const JITTER_MIN: f64 = 0.8;
@@ -297,8 +296,6 @@ impl Drop for Automation {
 trait Backend {
     fn press(&self, button: MouseButton) -> Result<(), String>;
     fn release(&self, button: MouseButton) -> Result<(), String>;
-    fn key_down(&self, key: Key) -> Result<(), String>;
-    fn key_up(&self, key: Key) -> Result<(), String>;
     fn wheel(&self, delta: i32) -> Result<(), String>;
     fn move_to(&self, x: i32, y: i32) -> Result<(), String>;
 }
@@ -312,14 +309,6 @@ impl Backend for SystemBackend {
 
     fn release(&self, button: MouseButton) -> Result<(), String> {
         mouse_input::release(button)
-    }
-
-    fn key_down(&self, key: Key) -> Result<(), String> {
-        keyboard_input::key_down(key)
-    }
-
-    fn key_up(&self, key: Key) -> Result<(), String> {
-        keyboard_input::key_up(key)
     }
 
     fn wheel(&self, delta: i32) -> Result<(), String> {
@@ -390,7 +379,7 @@ fn run_repeated(
             return JobReport::cancelled(task.mode, completed);
         }
         if let Err(error) = action.send(backend, &mut held) {
-            let error = merge_release_error(error, held.release_all().button);
+            let error = merge_release_error(error, held.release_all());
             return JobReport::failed(task.mode, completed, error);
         }
         completed += 1;
@@ -404,7 +393,7 @@ fn run_repeated(
         }
     }
 
-    if let Some(error) = held.release_all().button {
+    if let Some(error) = held.release_all() {
         return JobReport::failed(task.mode, completed, error);
     }
     JobReport::finished(task.mode, completed)
@@ -437,7 +426,7 @@ fn run_hold(
             report
         }
         Err(error) => {
-            let error = held.release_all().button.unwrap_or(error);
+            let error = held.release_all().unwrap_or(error);
             let mut report = JobReport::cancelled(mode, 0);
             report.error = Some(t!("error-release-button", detail = error).to_string());
             report.hold_pressed = true;
@@ -457,37 +446,18 @@ fn run_script(backend: &dyn Backend, script: &Script, cancel: &Receiver<()>) -> 
     let outcome = run_steps(script.steps(), backend, cancel, &mut held, &mut completed);
 
     let unfinished_buttons = held.any_button();
-    let unfinished_keys = held.any_key();
-    let unfinished_key_names = held.key_names();
     let release_errors = held.release_all();
     match outcome {
         Ok(()) => {
             if let Some(error) = combine_errors(FailureKind::Finished, release_errors) {
                 return JobReport::failed(mode, completed, error);
             }
-            match (unfinished_buttons, unfinished_keys) {
-                (true, true) => {
-                    return JobReport::failed(
-                        mode,
-                        completed,
-                        t!("error-script-ends-held-both", keys = unfinished_key_names).to_string(),
-                    );
-                }
-                (true, false) => {
-                    return JobReport::failed(
-                        mode,
-                        completed,
-                        t!("error-script-ends-held").to_string(),
-                    );
-                }
-                (false, true) => {
-                    return JobReport::failed(
-                        mode,
-                        completed,
-                        t!("error-script-ends-held-key", keys = unfinished_key_names).to_string(),
-                    );
-                }
-                (false, false) => {}
+            if unfinished_buttons {
+                return JobReport::failed(
+                    mode,
+                    completed,
+                    t!("error-script-ends-held").to_string(),
+                );
             }
             JobReport::finished(mode, completed)
         }
@@ -510,56 +480,17 @@ enum FailureKind<'a> {
     Failed(&'a str),
 }
 
-/// Renders the release failures for a script outcome: a normal finish reports release says
+/// Renders the release error for a script outcome: a normal finish reports release says
 /// nothing about stopping, a cancellation mentions Stop, and a primary failure keeps its own
 /// message with any release failure appended.
-fn combine_errors(kind: FailureKind<'_>, errors: ReleaseErrors) -> Option<String> {
-    let ReleaseErrors { button, key } = errors;
-    match (kind, button, key) {
-        (FailureKind::Finished, Some(button), Some(key)) => {
-            Some(t!("error-release-held-both", button = button, key = key).to_string())
-        }
-        (FailureKind::Finished, Some(detail), None) => {
-            Some(t!("error-release-held-button", detail = detail).to_string())
-        }
-        (FailureKind::Finished, None, Some(detail)) => {
-            Some(t!("error-release-held-key", detail = detail).to_string())
-        }
-        (FailureKind::Stopped, Some(button), Some(key)) => Some(
-            t!(
-                "error-release-held-both-after-stop",
-                button = button,
-                key = key
-            )
-            .to_string(),
-        ),
-        (FailureKind::Stopped, Some(detail), None) => {
+fn combine_errors(kind: FailureKind<'_>, error: Option<String>) -> Option<String> {
+    let detail = error?;
+    match kind {
+        FailureKind::Finished => Some(t!("error-release-held-button", detail = detail).to_string()),
+        FailureKind::Stopped => {
             Some(t!("error-release-held-after-stop", detail = detail).to_string())
         }
-        (FailureKind::Stopped, None, Some(detail)) => {
-            Some(t!("error-release-held-key-after-stop", detail = detail).to_string())
-        }
-        (FailureKind::Failed(error), Some(button), Some(key)) => Some(
-            t!(
-                "error-release-held-also-both",
-                error = error,
-                button_error = button,
-                key_error = key
-            )
-            .to_string(),
-        ),
-        (FailureKind::Failed(error), Some(button), None) => {
-            Some(merge_release_error(error.to_owned(), Some(button)))
-        }
-        (FailureKind::Failed(error), None, Some(key)) => Some(
-            t!(
-                "error-release-held-also-key",
-                error = error,
-                release_error = key
-            )
-            .to_string(),
-        ),
-        (_, None, None) => None,
+        FailureKind::Failed(error) => Some(merge_release_error(error.to_owned(), Some(detail))),
     }
 }
 
@@ -613,15 +544,6 @@ fn run_steps(
             Step::Release(button) => {
                 held.release_button(*button).map_err(ScriptStop::Failed)?;
             }
-            Step::KeyPress(key) => {
-                held.tap_key(*key).map_err(ScriptStop::Failed)?;
-            }
-            Step::KeyDown(key) => {
-                held.press_key(*key).map_err(ScriptStop::Failed)?;
-            }
-            Step::KeyUp(key) => {
-                held.release_key(*key).map_err(ScriptStop::Failed)?;
-            }
             Step::Scroll { up, notches } => {
                 let notches = i32::try_from(*notches)
                     .map_err(|_| ScriptStop::Failed(t!("error-scroll-too-large").to_string()))?;
@@ -654,23 +576,14 @@ fn is_cancelled(cancel: &Receiver<()>) -> bool {
     }
 }
 
-/// Release failures for the two kinds of held input, kept apart so the user-facing message can
-/// still say whether a mouse button, a key or both failed to release.
-#[derive(Debug, Default)]
-struct ReleaseErrors {
-    button: Option<String>,
-    key: Option<String>,
-}
-
-/// Tracks buttons pressed by clicks or `*_down` and keys pressed by `key_down` so every exit
-/// path (normal end, cancellation or an input error) releases them. A click presses and then
-/// releases as two calls; if the release fails, the flag stays set and the cleanup paths retry
-/// the release. Methods only change state after the corresponding call succeeds; `Drop` is the
-/// final safety net if the worker thread unwinds.
+/// Tracks buttons pressed by clicks or `*_down` so every exit path (normal end, cancellation or
+/// an input error) releases them. A click presses and then releases as two calls; if the release
+/// fails, the flag stays set and the cleanup paths retry the release. Methods only change state
+/// after the corresponding call succeeds; `Drop` is the final safety net if the worker thread
+/// unwinds.
 struct HeldInput<'a> {
     backend: &'a dyn Backend,
     buttons: ButtonState,
-    keys: KeyState,
     /// Set once an explicit cleanup has run so `Drop` does not silently retry a release whose
     /// final failure was already reported to the user.
     finalized: bool,
@@ -681,21 +594,12 @@ impl<'a> HeldInput<'a> {
         Self {
             backend,
             buttons: ButtonState::default(),
-            keys: KeyState::default(),
             finalized: false,
         }
     }
 
     fn any_button(&self) -> bool {
         self.buttons.any()
-    }
-
-    fn any_key(&self) -> bool {
-        self.keys.any()
-    }
-
-    fn key_names(&self) -> String {
-        self.keys.key_names()
     }
 
     fn press_button(&mut self, button: MouseButton) -> Result<(), String> {
@@ -720,41 +624,15 @@ impl<'a> HeldInput<'a> {
         self.release_button(button)
     }
 
-    fn press_key(&mut self, key: Key) -> Result<(), String> {
-        let next = self.keys.clone().after_press(key)?;
-        self.backend.key_down(key)?;
-        self.keys = next;
-        self.finalized = false;
-        Ok(())
-    }
-
-    fn release_key(&mut self, key: Key) -> Result<(), String> {
-        let next = self.keys.clone().after_release(key)?;
-        self.backend.key_up(key)?;
-        self.keys = next;
-        Ok(())
-    }
-
-    fn tap_key(&mut self, key: Key) -> Result<(), String> {
-        self.keys.check_tap(key)?;
-        self.press_key(key)?;
-        self.release_key(key)
-    }
-
-    /// Releases anything still held, with one retry per kind when a release fails. Every held
-    /// button and key is attempted even when one call fails, so a failure on one does not keep
-    /// the others down. Flags stay set on failure for the retry.
-    fn release_all(&mut self) -> ReleaseErrors {
+    /// Releases any still held button, with one retry when a release fails. Every held button
+    /// is attempted even when one call fails, so a failure on one does not keep the other down.
+    /// Flags stay set on failure for the retry.
+    fn release_all(&mut self) -> Option<String> {
         self.finalized = true;
-        let button = match self.release_buttons_once() {
+        match self.release_buttons_once() {
             None => None,
             Some(_) => self.release_buttons_once(),
-        };
-        let key = match self.release_keys_once() {
-            None => None,
-            Some(_) => self.release_keys_once(),
-        };
-        ReleaseErrors { button, key }
+        }
     }
 
     fn release_buttons_once(&mut self) -> Option<String> {
@@ -779,38 +657,12 @@ impl<'a> HeldInput<'a> {
         }
         first_error
     }
-
-    /// Releases held keys in reverse press order, attempting every key even when one release
-    /// fails. Keys that still fail stay marked as held.
-    fn release_keys_once(&mut self) -> Option<String> {
-        let keys: Vec<Key> = self.keys.held().collect();
-        let mut first_error = None;
-        for key in keys.into_iter().rev() {
-            if !self.keys.is_held(key) {
-                continue;
-            }
-            match self.backend.key_up(key) {
-                Ok(()) => {
-                    if let Ok(next) = self.keys.clone().after_release(key) {
-                        self.keys = next;
-                    }
-                }
-                Err(error) => {
-                    if first_error.is_none() {
-                        first_error = Some(error);
-                    }
-                }
-            }
-        }
-        first_error
-    }
 }
 
 impl Drop for HeldInput<'_> {
     fn drop(&mut self) {
         if !self.finalized {
             let _ = self.release_buttons_once();
-            let _ = self.release_keys_once();
         }
     }
 }

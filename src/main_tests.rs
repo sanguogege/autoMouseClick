@@ -197,54 +197,50 @@ fn every_script_mode_renders_offscreen() {
 #[test]
 fn hotkey_conflict_restores_the_previous_key_and_queues_an_error_notice() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
+        MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
     };
 
     let _language = crate::test_support::english();
-    let occupied = crate::test_support::combo(true, true, true, 0x86); // F23
-    let previous = crate::test_support::combo(true, true, true, 0x87); // F24
-
+    // F11 and F12 are common presets. If another program already owns either one, this test
+    // cannot prove anything about conflict rollback, so skip it.
     let (ready_sender, ready) = std::sync::mpsc::channel();
     let (release_sender, release) = std::sync::mpsc::channel::<()>();
     let blocker = std::thread::spawn(move || {
-        let modifiers = MOD_NOREPEAT | MOD_CONTROL | MOD_ALT | MOD_SHIFT;
-        let registered =
-            unsafe { RegisterHotKey(None, 0x233, modifiers, u32::from(occupied.virtual_key)) };
+        // SAFETY: registering a hotkey on this thread's queue has no pointer preconditions.
+        let registered = unsafe { RegisterHotKey(None, 0x233, MOD_NOREPEAT, 0x7B) };
         let _ = ready_sender.send(registered.is_ok());
         if registered.is_ok() {
             let _ = release.recv();
+            // SAFETY: unregistering the key from the thread that registered it.
             unsafe {
                 let _ = UnregisterHotKey(None, 0x233);
             }
         }
     });
-    // Another program may already own one of these test combinations; the test proves nothing
-    // in that environment, so skip it rather than fail an unrelated run.
     if !ready.recv().unwrap_or(false) {
         let _ = blocker.join();
         return;
     }
-    let _ = UnregisterHotKey; // silence unused import if cfg differs
 
     let mut app = app(ClickConfig {
-        hotkey: Hotkey::Custom(previous),
+        hotkey: Hotkey::F11,
         ..ClickConfig::default()
     });
     let waker = Waker::new(|| {});
     app.sync_hotkey(waker.clone());
-    if app.hotkey_working != Some(Hotkey::Custom(previous)) {
+    if app.hotkey_working != Some(Hotkey::F11) {
         let _ = release_sender.send(());
         let _ = blocker.join();
         return;
     }
-    assert_eq!(app.config.hotkey, Hotkey::Custom(previous));
-    assert_eq!(app.hotkey_working, Some(Hotkey::Custom(previous)));
+    assert_eq!(app.config.hotkey, Hotkey::F11);
+    assert_eq!(app.hotkey_working, Some(Hotkey::F11));
     assert!(!app.hotkey_unavailable);
 
-    app.config.hotkey = Hotkey::Custom(occupied);
+    app.config.hotkey = Hotkey::F12;
     app.sync_hotkey(waker);
 
-    assert_eq!(app.config.hotkey, Hotkey::Custom(previous));
+    assert_eq!(app.config.hotkey, Hotkey::F11);
     assert!(!app.hotkey_unavailable);
     let notice = app
         .pending_notice
