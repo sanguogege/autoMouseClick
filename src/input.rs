@@ -1,4 +1,4 @@
-//! Shared Windows `SendInput` wrapper used by the mouse and keyboard modules.
+//! Shared Windows `SendInput` wrapper used by the mouse input module.
 
 #[cfg(windows)]
 pub(crate) fn send(

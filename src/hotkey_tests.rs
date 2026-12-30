@@ -98,7 +98,7 @@ fn a_stalled_listener_blocks_rebinding_its_combination_until_it_exits() {
         running: Arc::clone(&running),
     });
 
-    assert!(service.rebind(Some(stalled)).is_err());
+    assert!(service.rebind(stalled).is_err());
     assert!(!service.has_active());
 
     running.store(false, Ordering::Release);
@@ -126,7 +126,7 @@ fn a_stalled_combination_does_not_tear_down_the_working_hotkey() {
         running: Arc::new(AtomicBool::new(true)),
     });
 
-    assert!(service.rebind(Some(stalled)).is_err());
+    assert!(service.rebind(stalled).is_err());
     assert_eq!(service.requested, Some(working));
     assert!(service.has_active());
     assert_eq!(service.active_combo(), Some(working));
@@ -204,28 +204,7 @@ fn a_listener_guard_unregisters_a_real_hotkey_when_dropped() {
 
 #[cfg(windows)]
 #[test]
-fn a_stalled_recording_combination_restores_the_suspended_key() {
-    let _language = crate::test_support::english();
-    let previous = combo(true, true, true, 0x84); // F21
-    let stalled = combo(true, true, true, 0x85); // F22
-    let mut service = HotkeyService::new(Waker::new(|| {}));
-    assert!(service.rebind(Some(previous)).is_ok());
-    assert!(service.rebind(None).is_ok());
-    assert_eq!(service.suspended, Some(previous));
-    service.stalled.push(StalledListener {
-        combo: stalled,
-        running: Arc::new(AtomicBool::new(true)),
-    });
-
-    assert!(service.rebind(Some(stalled)).is_err());
-    assert_eq!(service.active_combo(), Some(previous));
-    assert!(service.suspended.is_none());
-    assert!(service.is_stalled(stalled));
-}
-
-#[cfg(windows)]
-#[test]
-fn a_failed_registration_after_suspension_restores_the_previous_key() {
+fn a_failed_registration_restores_the_previous_key() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
     };
@@ -258,18 +237,15 @@ fn a_failed_registration_after_suspension_restores_the_previous_key() {
     }
 
     let mut service = HotkeyService::new(Waker::new(|| {}));
-    if service.rebind(Some(previous)).is_err() {
+    if service.rebind(previous).is_err() {
         let _ = release_sender.send(());
         let _ = blocker.join();
         return;
     }
     assert_eq!(service.active_combo(), Some(previous));
 
-    // Recording suspends global hotkeys, then the recorded combination turns out to be
-    // taken. The key that worked before recording must come back.
-    assert!(service.rebind(None).is_ok());
-    assert!(!service.has_active());
-    assert!(service.rebind(Some(occupied)).is_err());
+    // The newly selected key turns out to be taken. The key that worked before must come back.
+    assert!(service.rebind(occupied).is_err());
     assert_eq!(service.active_combo(), Some(previous));
 
     drop(service);

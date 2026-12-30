@@ -1,6 +1,6 @@
 # 完整示例：包含 .msck 的全部命令。
-# 坐标是虚拟屏幕像素。运行前请按目标窗口调整坐标和按键，并先在安全窗口里试跑。
-# 键盘输入会发送到当前活动窗口，脚本没有“仅作用于本程序”的限制。
+# 坐标是虚拟屏幕像素。运行前请按目标窗口调整坐标和鼠标按键，并先在安全窗口里试跑。
+# 脚本没有“仅作用于本程序”的限制。
 
 # 移动指针，左右键单击
 move 400 300
@@ -29,16 +29,11 @@ delay 100
 scroll_down 2
 delay 200
 
-# 键盘：Ctrl+C 组合键，以及单次 Enter
-key_down ctrl
-key_press c
-key_up ctrl
-delay 100
-key_press enter
-delay 200
-
 # 循环：repeat 与 end 之间可以放任意命令，也可以继续嵌套 repeat
-repeat 3
-    left_click
-    delay 150
+repeat 2
+    repeat 3
+        left_click
+        delay 100
+    end
+    delay 200
 end

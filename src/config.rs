@@ -65,28 +65,6 @@ pub struct KeyCombo {
     pub virtual_key: u16,
 }
 
-impl KeyCombo {
-    /// Custom combinations must include Ctrl or Alt and use a supported non-modifier main key.
-    /// This keeps a combo from capturing ordinary typing (such as Shift+K or a bare letter).
-    pub(crate) fn is_valid(self) -> bool {
-        (self.ctrl || self.alt) && is_supported_hotkey_key(self.virtual_key)
-    }
-}
-
-/// Main keys a custom global hotkey can use. Escape and modifier keys are intentionally excluded
-/// so the recorder cannot save a combination that would collide with escaping or modifiers.
-pub(crate) fn is_supported_hotkey_key(virtual_key: u16) -> bool {
-    matches!(
-        virtual_key,
-        0x08 | 0x09 | 0x0D | 0x20 | 0x21..=0x28 | 0x2D | 0x2E
-            | 0x30..=0x39
-            | 0x41..=0x5A
-            | 0x70..=0x7B
-            | 0xBA..=0xC0
-            | 0xDB..=0xDE
-    )
-}
-
 impl fmt::Display for KeyCombo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.ctrl {
@@ -199,7 +177,7 @@ fn fallback_key_name(virtual_key: u16) -> String {
     }
 }
 
-/// Single source of truth for the named keys the recorder, presets and settings share.
+/// Single source of truth for the named keys the presets and settings share.
 pub(crate) fn named_key_virtual_key(key: Key) -> Option<u16> {
     NAMED_KEYS
         .iter()
@@ -222,12 +200,6 @@ pub enum Hotkey {
     F12,
     Home,
     End,
-    /// A combination recorded by the user, for example Ctrl+Alt+K.
-    Custom(KeyCombo),
-    /// Sentinel shown only while the select is in its recording state. It is never registered;
-    /// a successful recording turns it into [`Hotkey::Custom`] and cancelling restores the
-    /// previous choice.
-    RecordCustom,
 }
 
 /// Single source of truth for the fixed presets: enum value and cpui key. Virtual keys and
@@ -256,49 +228,31 @@ impl Hotkey {
             .find_map(|(hotkey, key)| (*hotkey == self).then_some(*key))
     }
 
-    /// Label of the fixed preset keys. Custom combinations are labelled by their [`KeyCombo`].
+    /// Label of the fixed preset keys.
     pub fn label(self) -> &'static str {
-        self.preset_key()
-            .and_then(named_key_name)
-            .unwrap_or("Custom")
+        let key = self.preset_key().expect("all hotkeys are presets");
+        named_key_name(key).expect("preset keys have labels")
     }
 
-    /// The key sent to `RegisterHotKey`, or `None` while a recording is in progress.
-    pub fn key_combo(self) -> Option<KeyCombo> {
-        match self {
-            Self::Custom(combo) => Some(combo),
-            Self::RecordCustom => None,
-            preset => Some(KeyCombo {
-                ctrl: false,
-                alt: false,
-                shift: false,
-                virtual_key: named_key_virtual_key(preset.preset_key()?)?,
-            }),
+    /// The key sent to `RegisterHotKey`.
+    pub fn key_combo(self) -> KeyCombo {
+        let key = self.preset_key().expect("all hotkeys are presets");
+        KeyCombo {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            virtual_key: named_key_virtual_key(key).expect("preset keys have virtual keys"),
         }
     }
 
-    /// The selection matching a registered combination: a fixed preset when one uses the same
-    /// key, otherwise a recorded custom combination.
-    pub fn from_combo(combo: KeyCombo) -> Self {
+    /// The preset matching a registered combination, if any.
+    pub fn from_combo(combo: KeyCombo) -> Option<Self> {
         if combo.ctrl || combo.alt || combo.shift {
-            return Self::Custom(combo);
+            return None;
         }
-        PRESET_HOTKEYS
-            .into_iter()
-            .find_map(|(hotkey, key)| {
-                (named_key_virtual_key(key) == Some(combo.virtual_key)).then_some(hotkey)
-            })
-            .unwrap_or(Self::Custom(combo))
-    }
-
-    /// The text used in the Start/Stop button. For a recorded combination this is the
-    /// combination itself, e.g. `Ctrl+Alt+K`.
-    pub fn display_label(self) -> String {
-        match self {
-            Self::Custom(combo) => combo.to_string(),
-            Self::RecordCustom => t!("hotkey-custom").to_string(),
-            preset => preset.label().to_owned(),
-        }
+        PRESET_HOTKEYS.into_iter().find_map(|(hotkey, key)| {
+            (named_key_virtual_key(key) == Some(combo.virtual_key)).then_some(hotkey)
+        })
     }
 }
 
@@ -342,7 +296,7 @@ impl ClickConfig {
     /// The Start button omits the hotkey suffix while that hotkey is not actually registered.
     pub fn start_button_label_when(&self, hotkey_available: bool) -> String {
         if hotkey_available {
-            t!("start", hotkey = self.hotkey.display_label()).to_string()
+            t!("start", hotkey = self.hotkey.label()).to_string()
         } else {
             t!("start-without-hotkey").to_string()
         }
@@ -350,7 +304,7 @@ impl ClickConfig {
 
     pub fn stop_button_label_when(&self, hotkey_available: bool) -> String {
         if hotkey_available {
-            t!("stop", hotkey = self.hotkey.display_label()).to_string()
+            t!("stop", hotkey = self.hotkey.label()).to_string()
         } else {
             t!("stop-without-hotkey").to_string()
         }

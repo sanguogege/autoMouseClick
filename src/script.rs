@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use cpui::t;
 
-use crate::keyboard_input::{Key, parse_key};
 use crate::mouse_input::{MouseButton, WHEEL_DELTA};
 
 /// Refuse to load a script larger than this. A script is a short list of commands, not a data
@@ -35,9 +34,6 @@ pub enum Step {
     Click(MouseButton),
     Press(MouseButton),
     Release(MouseButton),
-    KeyPress(Key),
-    KeyDown(Key),
-    KeyUp(Key),
     Scroll { up: bool, notches: u32 },
     Repeat { times: u32, body: Vec<Node> },
 }
@@ -207,41 +203,23 @@ impl Script {
         &self.steps
     }
 
-    /// Checks mouse and keyboard down/up state through every command, including repeated
-    /// iterations, so a state error is reported before any input is injected. A repeat is
-    /// deterministic over the held-input state, so once a state repeats, all later iterations
-    /// follow the same safe cycle.
+    /// Checks mouse button down/up state through every command, including repeated iterations,
+    /// so a state error is reported before any input is injected. A repeat is deterministic
+    /// over the held-input state, so once a state repeats, all later iterations follow the same
+    /// safe cycle.
     pub fn validate_input_state(&self) -> Result<(), String> {
         let mut tracker = InputTracker::default();
         validate_steps(&self.steps, &mut tracker)?;
-        let button_line = tracker.pressed_buttons_at.into_iter().flatten().min();
-        let key_line = tracker
-            .keys
-            .held()
-            .filter_map(|key| tracker.pressed_keys_at.get(&key).copied())
-            .min();
-        let buttons = tracker.buttons.any();
-        let keys = tracker.keys.any();
-        let key_names = tracker.keys.key_names();
-        match (buttons, keys) {
-            (false, false) => Ok(()),
-            (true, false) => Err(line_error(
-                button_line.unwrap_or(1),
-                t!("error-script-ends-held").to_string(),
-            )),
-            (false, true) => Err(line_error(
-                key_line.unwrap_or(1),
-                t!("error-script-ends-held-key", keys = key_names).to_string(),
-            )),
-            (true, true) => {
-                // Point at the earliest press that was never released.
-                let line = button_line.into_iter().chain(key_line).min().unwrap_or(1);
-                Err(line_error(
-                    line,
-                    t!("error-script-ends-held-both", keys = key_names).to_string(),
-                ))
-            }
+        if tracker.buttons.any() {
+            let line = tracker
+                .pressed_buttons_at
+                .into_iter()
+                .flatten()
+                .min()
+                .unwrap_or(1);
+            return Err(line_error(line, t!("error-script-ends-held").to_string()));
         }
+        Ok(())
     }
 }
 
@@ -318,77 +296,6 @@ impl ButtonState {
     }
 }
 
-/// The logical state of the keys held by a script. It follows the same transition rules as
-/// [`ButtonState`] so pre-validation and the live `HeldKeys` driver cannot drift apart.
-#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct KeyState {
-    /// Keys in press order, so cleanup releases the most recently pressed key first and
-    /// messages list keys in the order they were pressed.
-    held: Vec<Key>,
-}
-
-impl KeyState {
-    pub(crate) fn is_held(&self, key: Key) -> bool {
-        self.held.contains(&key)
-    }
-
-    pub(crate) fn any(&self) -> bool {
-        !self.held.is_empty()
-    }
-
-    pub(crate) fn held(&self) -> impl Iterator<Item = Key> + '_ {
-        self.held.iter().copied()
-    }
-
-    pub(crate) fn key_names(&self) -> String {
-        self.held
-            .iter()
-            .map(|key| key.name())
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    pub(crate) fn after_press(mut self, key: Key) -> Result<Self, String> {
-        if self.is_held(key) {
-            return Err(t!(
-                "error-key-press-already-held",
-                down = "key_down",
-                key = key.name()
-            )
-            .to_string());
-        }
-        self.held.push(key);
-        Ok(self)
-    }
-
-    pub(crate) fn after_release(mut self, key: Key) -> Result<Self, String> {
-        let Some(index) = self.held.iter().position(|held| *held == key) else {
-            return Err(t!(
-                "error-key-release-without-press",
-                up = "key_up",
-                down = "key_down",
-                key = key.name()
-            )
-            .to_string());
-        };
-        self.held.remove(index);
-        Ok(self)
-    }
-
-    pub(crate) fn check_tap(&self, key: Key) -> Result<(), String> {
-        if self.is_held(key) {
-            return Err(t!(
-                "error-key-tap-while-held",
-                press = "key_press",
-                key = key.name(),
-                up = "key_up"
-            )
-            .to_string());
-        }
-        Ok(())
-    }
-}
-
 const fn button_index(button: MouseButton) -> usize {
     match button {
         MouseButton::Left => 0,
@@ -399,9 +306,7 @@ const fn button_index(button: MouseButton) -> usize {
 #[derive(Default)]
 struct InputTracker {
     buttons: ButtonState,
-    keys: KeyState,
     pressed_buttons_at: [Option<usize>; 2],
-    pressed_keys_at: BTreeMap<Key, usize>,
 }
 
 fn validate_steps(steps: &[Node], tracker: &mut InputTracker) -> Result<(), String> {
@@ -429,28 +334,6 @@ fn validate_steps(steps: &[Node], tracker: &mut InputTracker) -> Result<(), Stri
                     .map_err(|error| line_error(line, error))?;
                 tracker.pressed_buttons_at[button_index(*button)] = None;
             }
-            Step::KeyPress(key) => {
-                tracker
-                    .keys
-                    .check_tap(*key)
-                    .map_err(|error| line_error(line, error))?;
-            }
-            Step::KeyDown(key) => {
-                tracker.keys = tracker
-                    .keys
-                    .clone()
-                    .after_press(*key)
-                    .map_err(|error| line_error(line, error))?;
-                tracker.pressed_keys_at.insert(*key, line);
-            }
-            Step::KeyUp(key) => {
-                tracker.keys = tracker
-                    .keys
-                    .clone()
-                    .after_release(*key)
-                    .map_err(|error| line_error(line, error))?;
-                tracker.pressed_keys_at.remove(key);
-            }
             Step::Repeat { times, body } => {
                 // Each iteration is deterministic over the held-input state. Once a state
                 // repeats, skip whole cycles, then simulate the remainder so the state left for
@@ -458,7 +341,7 @@ fn validate_steps(steps: &[Node], tracker: &mut InputTracker) -> Result<(), Stri
                 let mut seen = BTreeMap::new();
                 let mut iteration = 0u32;
                 while iteration < *times {
-                    let snapshot = (tracker.buttons, tracker.keys.clone());
+                    let snapshot = tracker.buttons;
                     if let Some(first) = seen.get(&snapshot).copied() {
                         let cycle = iteration - first;
                         let remaining = (*times - iteration) % cycle;
@@ -565,22 +448,6 @@ fn parse_command(
             supplied,
             Step::Release(MouseButton::Right),
         ),
-        "key_down" | "key_up" | "key_press" => {
-            expect_token_count(command_token, line_number, supplied, 1)?;
-            let token = args.next().expect("arity checked");
-            let key = parse_key(token).ok_or_else(|| {
-                line_error(
-                    line_number,
-                    t!("script-unknown-key", key = token).to_string(),
-                )
-            })?;
-            Ok(match command.as_str() {
-                "key_down" => Step::KeyDown(key),
-                "key_up" => Step::KeyUp(key),
-                "key_press" => Step::KeyPress(key),
-                _ => unreachable!("matched key command"),
-            })
-        }
         "scroll_up" | "scroll_down" => {
             expect_token_count(command_token, line_number, supplied, 1)?;
             let notches = parse_number::<u32>(

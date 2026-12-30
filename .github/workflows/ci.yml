@@ -102,23 +102,52 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
         run: cargo build --release --locked
-      - name: Package release archive
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(
+            "$([Environment]::GetFolderPath('ProgramFilesX86'))\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe was not found after installing Inno Setup"
+          }
+          "ISCC=$iscc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - name: Build installer
         shell: pwsh
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $dist = "dist"
-          $stage = Join-Path $dist "autoMouseClick"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/release/autoMouseClick.exe" $stage
-          Copy-Item "README.md" $stage
-          Copy-Item -Path "scripts" -Destination $stage -Recurse
-          $archive = Join-Path $dist "autoMouseClick-v$env:VERSION-windows-x64.zip"
-          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $archive -Force
-          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $(Split-Path $archive -Leaf)" |
-            Set-Content -Path "$archive.sha256" -Encoding ascii
+          $match = [regex]::Match($env:VERSION, '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?')
+          if (-not $match.Success) {
+            throw "Version '$env:VERSION' must start with numeric x.y.z for the installer version resource."
+          }
+          $fourth = if ($match.Groups[4].Success) { $match.Groups[4].Value } else { '0' }
+          $version4 = "$($match.Groups[1].Value).$($match.Groups[2].Value).$($match.Groups[3].Value).$fourth"
+          $dist = Join-Path (Get-Location) "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          & $env:ISCC "installer\autoMouseClick.iss" `
+            "/DAppVersion=$env:VERSION" `
+            "/DAppVersion4=$version4" `
+            "/O$dist" `
+            "/FautoMouseClick-Setup-$env:VERSION"
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup compilation failed with exit code $LASTEXITCODE"
+          }
+          $installer = Join-Path $dist "autoMouseClick-Setup-$env:VERSION.exe"
+          if (-not (Test-Path $installer)) {
+            throw "Installer was not created: $installer"
+          }
+          $hash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $(Split-Path $installer -Leaf)" |
+            Set-Content -Path "$installer.sha256" -Encoding ascii
           Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
@@ -128,5 +157,5 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            dist/*.zip
-            dist/*.zip.sha256
+            dist/*.exe
+            dist/*.exe.sha256

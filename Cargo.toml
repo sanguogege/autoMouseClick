@@ -1,10 +1,10 @@
 [package]
 name = "autoMouseClick"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 # Matches cpui 0.4.3's own minimum Rust version (also covers edition 2024 let-chains).
 rust-version = "1.89"
-description = "Windows mouse auto-clicker with custom hotkeys and .msck scripts"
+description = "Windows mouse auto-clicker with preset global hotkeys and .msck scripts"
 publish = false
 
 [dependencies]
