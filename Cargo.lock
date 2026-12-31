@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "autoMouseClick"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cpui",
  "windows",
