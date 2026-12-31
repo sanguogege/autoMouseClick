@@ -1,0 +1,285 @@
+master:
+  push:
+    - name: windows-check-and-release
+      ifModify:
+        - Cargo.toml
+      runner:
+        namespace: group
+        tags:
+          - windows
+      stages:
+        - name: Resolve version and release state
+          script: |
+            $ErrorActionPreference = 'Stop'
+            $content = Get-Content -Raw -Encoding UTF8 'Cargo.toml'
+            $match = [regex]::Match($content, '(?m)^\s*version\s*=\s*"([^"]+)"')
+            if (-not $match.Success) { throw 'Cargo.toml has no version = "..." line' }
+            $version = $match.Groups[1].Value
+            $tag = "v$version"
+
+            # Compare with the commit that was on the branch before this push. If the runner
+            # has no object for it (for example a shallow clone), fall back to the release check.
+            $versionChanged = $true
+            $before = $env:CNB_BEFORE_SHA
+            if ($before -and ($before -notmatch '^0+$')) {
+              & git cat-file -e "$before^{commit}" 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                $oldLines = & git show "${before}:Cargo.toml" 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                  $oldText = ($oldLines -join "`n")
+                  $oldMatch = [regex]::Match($oldText, '(?m)^\s*version\s*=\s*"([^"]+)"')
+                  if ($oldMatch.Success) {
+                    $versionChanged = ($oldMatch.Groups[1].Value -ne $version)
+                  }
+                }
+              }
+            }
+
+            $api = $env:CNB_API_ENDPOINT
+            if (-not $api) { $api = 'https://api.cnb.cool' }
+            $api = $api.TrimEnd('/')
+            $repo = $env:CNB_REPO_SLUG
+            $headers = @{ Authorization = "Bearer $env:CNB_TOKEN" }
+            $releaseId = ''
+            $existing = $null
+            try {
+              $existing = Invoke-RestMethod -Uri "$api/$repo/-/releases/tags/$tag" -Method Get -Headers $headers
+            } catch {
+              $status = $null
+              if ($_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
+              if ($status -ne 404) { throw }
+            }
+
+            $installerName = "autoMouseClick-Setup-$version.exe"
+            $release = $false
+            if ($existing) {
+              $releaseId = [string]$existing.id
+              $existingNames = @()
+              if ($existing.assets) {
+                $existingNames = @($existing.assets | ForEach-Object { [string]$_.name })
+              }
+              $needed = @($installerName, "$installerName.sha256")
+              $missing = @($needed | Where-Object { $existingNames -notcontains $_ })
+              if ($versionChanged -and ($missing.Count -gt 0)) { $release = $true }
+              Write-Host "Release $tag exists (id=$releaseId); missing assets: $($missing.Count)"
+            } elseif ($versionChanged) {
+              $release = $true
+            }
+
+            $state = [ordered]@{
+              version = $version
+              tag = $tag
+              release = $release
+              release_id = $releaseId
+              version_changed = $versionChanged
+            }
+            $state | ConvertTo-Json -Depth 3 | Set-Content -Path '.cnb-release.json' -Encoding UTF8
+            if ($release) {
+              Write-Host "Will build and publish $tag"
+            } else {
+              Write-Host "Skip release for $tag (version_changed=$versionChanged)"
+            }
+
+        - name: Check formatting, Clippy and tests
+          script: |
+            $ErrorActionPreference = 'Stop'
+            $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+            if ((Test-Path $cargoBin) -and ($env:Path -notlike "*$cargoBin*")) {
+              $env:Path = "$cargoBin;$env:Path"
+            }
+            if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+              throw 'cargo was not found on this runner; install the Rust toolchain first'
+            }
+            cargo fmt --check
+            if ($LASTEXITCODE -ne 0) { throw "cargo fmt failed with exit code $LASTEXITCODE" }
+            cargo clippy --all-targets --locked -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
+            cargo test --all-targets --locked
+            if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
+
+        - name: Check minimum Rust version
+          script: |
+            $ErrorActionPreference = 'Stop'
+            $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+            if ((Test-Path $cargoBin) -and ($env:Path -notlike "*$cargoBin*")) {
+              $env:Path = "$cargoBin;$env:Path"
+            }
+            if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+              throw 'rustup was not found on this runner; install the Rust toolchain first'
+            }
+            $toolchains = & rustup toolchain list
+            if (-not ($toolchains | Select-String -Pattern '^1\.89\.0' -Quiet)) {
+              rustup toolchain install 1.89.0 --profile minimal
+              if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed with exit code $LASTEXITCODE" }
+            }
+            rustup run 1.89.0 cargo test --locked
+            if ($LASTEXITCODE -ne 0) { throw "MSRV cargo test failed with exit code $LASTEXITCODE" }
+
+        - name: Build installer
+          script: |
+            $ErrorActionPreference = 'Stop'
+            $state = Get-Content -Raw -Encoding UTF8 '.cnb-release.json' | ConvertFrom-Json
+            if (-not $state.release) {
+              Write-Host 'No new version to publish; skipping installer build.'
+              exit 0
+            }
+            $version = [string]$state.version
+            $match = [regex]::Match($version, '^(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?')
+            if (-not $match.Success) {
+              throw "Version '$version' must start with numeric x.y.z for the installer version resource."
+            }
+            $fourth = '0'
+            if ($match.Groups[4].Success) { $fourth = $match.Groups[4].Value }
+            $version4 = "$($match.Groups[1].Value).$($match.Groups[2].Value).$($match.Groups[3].Value).$fourth"
+
+            $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+            if ((Test-Path $cargoBin) -and ($env:Path -notlike "*$cargoBin*")) {
+              $env:Path = "$cargoBin;$env:Path"
+            }
+            if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+              throw 'cargo was not found on this runner; install the Rust toolchain first'
+            }
+
+            $candidates = @(
+              "$([Environment]::GetFolderPath('ProgramFilesX86'))\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+              "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe"
+            )
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            if (-not $iscc) {
+              Write-Host 'Inno Setup was not found; trying to install it.'
+              $installed = $false
+              if (Get-Command winget -ErrorAction SilentlyContinue) {
+                $wingetArgs = @('install','--id','JRSoftware.InnoSetup','-e','--silent','--accept-package-agreements','--accept-source-agreements')
+                $proc = Start-Process winget -ArgumentList $wingetArgs -Wait -PassThru -NoNewWindow
+                if ($proc.ExitCode -eq 0) { $installed = $true }
+              }
+              if (-not $installed -and (Get-Command choco -ErrorAction SilentlyContinue)) {
+                & choco install innosetup -y --no-progress
+                if ($LASTEXITCODE -eq 0) { $installed = $true }
+              }
+              if (-not $installed) {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+                $setup = Join-Path $env:TEMP 'innosetup.exe'
+                Invoke-WebRequest -UseBasicParsing -Uri 'https://jrsoftware.org/download.php/is.exe' -OutFile $setup
+                $args = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/CURRENTUSER')
+                $proc = Start-Process -FilePath $setup -ArgumentList $args -Wait -PassThru
+                if ($proc.ExitCode -ne 0) { throw "Inno Setup installation failed with exit code $($proc.ExitCode)" }
+              }
+              $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+            }
+            if (-not $iscc) { throw 'ISCC.exe was not found after installing Inno Setup' }
+
+            cargo build --release --locked
+            if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed with exit code $LASTEXITCODE" }
+
+            $dist = Join-Path (Get-Location) 'dist'
+            New-Item -ItemType Directory -Force -Path $dist | Out-Null
+            & $iscc 'installer\autoMouseClick.iss' "/DAppVersion=$version" "/DAppVersion4=$version4" "/O$dist" "/FautoMouseClick-Setup-$version"
+            if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed with exit code $LASTEXITCODE" }
+
+            $installer = Join-Path $dist "autoMouseClick-Setup-$version.exe"
+            if (-not (Test-Path $installer)) { throw "Installer was not created: $installer" }
+            $hash = (Get-FileHash -Path $installer -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path $installer -Leaf)" | Set-Content -Path "$installer.sha256" -Encoding ascii
+            Get-ChildItem $dist | Select-Object Name, Length | Format-Table -AutoSize
+
+        - name: Publish CNB release
+          script: |
+            $ErrorActionPreference = 'Stop'
+            $state = Get-Content -Raw -Encoding UTF8 '.cnb-release.json' | ConvertFrom-Json
+            if (-not $state.release) {
+              Write-Host 'No new version to publish; skipping release upload.'
+              exit 0
+            }
+            $version = [string]$state.version
+            $tag = [string]$state.tag
+            $api = $env:CNB_API_ENDPOINT
+            if (-not $api) { $api = 'https://api.cnb.cool' }
+            $api = $api.TrimEnd('/')
+            $repo = $env:CNB_REPO_SLUG
+            $headers = @{ Authorization = "Bearer $env:CNB_TOKEN" }
+            $releaseId = [string]$state.release_id
+
+            if (-not $releaseId) {
+              $payload = [ordered]@{
+                tag_name = $tag
+                name = $tag
+                target_commitish = $env:CNB_COMMIT
+                draft = $false
+                prerelease = $false
+                make_latest = 'true'
+                body = "autoMouseClick $version`n`n- commit: $env:CNB_COMMIT_SHORT`n- message: $env:CNB_COMMIT_MESSAGE_TITLE"
+              }
+              $json = $payload | ConvertTo-Json -Depth 4 -Compress
+              $bodyBytes = [Text.Encoding]::UTF8.GetBytes($json)
+              $release = Invoke-RestMethod -Uri "$api/$repo/-/releases" -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $bodyBytes
+              $releaseId = [string]$release.id
+              Write-Host "Created release $tag (id=$releaseId)"
+            } else {
+              Write-Host "Reusing existing release $tag (id=$releaseId)"
+            }
+
+            $dist = Join-Path (Get-Location) 'dist'
+            $files = Get-ChildItem -Path $dist -File | Where-Object {
+              $_.Name -like 'autoMouseClick-Setup-*.exe' -or $_.Name -like 'autoMouseClick-Setup-*.exe.sha256'
+            }
+            if (-not $files) { throw "No installer files were found in $dist" }
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+            foreach ($file in $files) {
+              $assetPayload = [ordered]@{
+                asset_name = $file.Name
+                size = [int64]$file.Length
+                overwrite = $true
+              }
+              $assetJson = $assetPayload | ConvertTo-Json -Compress
+              $assetBytes = [Text.Encoding]::UTF8.GetBytes($assetJson)
+              $upload = Invoke-RestMethod -Uri "$api/$repo/-/releases/$releaseId/asset-upload-url" -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' -Body $assetBytes
+              Invoke-WebRequest -UseBasicParsing -Uri $upload.upload_url -Method Put -InFile $file.FullName -ContentType 'application/octet-stream' | Out-Null
+              Invoke-RestMethod -Uri $upload.verify_url -Method Post -Headers $headers | Out-Null
+              Write-Host "Uploaded $($file.Name)"
+            }
+
+  pull_request:
+    - name: windows-check
+      ifModify:
+        - Cargo.toml
+      runner:
+        namespace: group
+        tags:
+          - windows
+      stages:
+        - name: Check formatting, Clippy and tests
+          script: |
+            $ErrorActionPreference = 'Stop'
+            $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+            if ((Test-Path $cargoBin) -and ($env:Path -notlike "*$cargoBin*")) {
+              $env:Path = "$cargoBin;$env:Path"
+            }
+            if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+              throw 'cargo was not found on this runner; install the Rust toolchain first'
+            }
+            cargo fmt --check
+            if ($LASTEXITCODE -ne 0) { throw "cargo fmt failed with exit code $LASTEXITCODE" }
+            cargo clippy --all-targets --locked -- -D warnings
+            if ($LASTEXITCODE -ne 0) { throw "cargo clippy failed with exit code $LASTEXITCODE" }
+            cargo test --all-targets --locked
+            if ($LASTEXITCODE -ne 0) { throw "cargo test failed with exit code $LASTEXITCODE" }
+
+        - name: Check minimum Rust version
+          script: |
+            $ErrorActionPreference = 'Stop'
+            $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+            if ((Test-Path $cargoBin) -and ($env:Path -notlike "*$cargoBin*")) {
+              $env:Path = "$cargoBin;$env:Path"
+            }
+            if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
+              throw 'rustup was not found on this runner; install the Rust toolchain first'
+            }
+            $toolchains = & rustup toolchain list
+            if (-not ($toolchains | Select-String -Pattern '^1\.89\.0' -Quiet)) {
+              rustup toolchain install 1.89.0 --profile minimal
+              if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed with exit code $LASTEXITCODE" }
+            }
+            rustup run 1.89.0 cargo test --locked
+            if ($LASTEXITCODE -ne 0) { throw "MSRV cargo test failed with exit code $LASTEXITCODE" }
