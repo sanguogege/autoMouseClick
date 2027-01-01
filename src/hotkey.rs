@@ -332,10 +332,9 @@ fn listener(
         unsafe { RegisterHotKey(None, HOTKEY_ID, modifiers, u32::from(combo.virtual_key)) };
     if let Err(error) = registered {
         guard.notify = false;
-        let message = if error.code()
-            == windows::core::HRESULT::from_win32(
-                windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED.0,
-            ) {
+        let message = if windows::Win32::Foundation::WIN32_ERROR::from_error(&error)
+            == Some(windows::Win32::Foundation::ERROR_HOTKEY_ALREADY_REGISTERED)
+        {
             t!("error-hotkey-occupied", combo = combo.to_string()).to_string()
         } else {
             t!(
