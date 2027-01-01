@@ -197,14 +197,15 @@ pub enum Hotkey {
     F9,
     F10,
     F11,
-    F12,
     Home,
     End,
 }
 
 /// Single source of truth for the fixed presets: enum value and cpui key. Virtual keys and
 /// display labels come from [`NAMED_KEYS`] so each key is described in one place.
-pub(crate) const PRESET_HOTKEYS: [(Hotkey, Key); 14] = [
+/// F12 is intentionally absent because Windows reserves it for debuggers and `RegisterHotKey`
+/// rejects it with `ERROR_HOTKEY_ALREADY_REGISTERED`.
+pub(crate) const PRESET_HOTKEYS: [(Hotkey, Key); 13] = [
     (Hotkey::F1, Key::F1),
     (Hotkey::F2, Key::F2),
     (Hotkey::F3, Key::F3),
@@ -216,7 +217,6 @@ pub(crate) const PRESET_HOTKEYS: [(Hotkey, Key); 14] = [
     (Hotkey::F9, Key::F9),
     (Hotkey::F10, Key::F10),
     (Hotkey::F11, Key::F11),
-    (Hotkey::F12, Key::F12),
     (Hotkey::Home, Key::Home),
     (Hotkey::End, Key::End),
 ];

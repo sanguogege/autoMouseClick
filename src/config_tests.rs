@@ -71,4 +71,10 @@ fn hotkeys_are_recovered_from_their_registered_combination() {
 
     let modified = crate::test_support::combo(true, false, false, 0x74);
     assert_eq!(Hotkey::from_combo(modified), None);
+
+    // F12 is reserved by Windows and cannot be registered as a global hotkey.
+    assert_eq!(
+        Hotkey::from_combo(crate::test_support::combo(false, false, false, 0x7B)),
+        None
+    );
 }

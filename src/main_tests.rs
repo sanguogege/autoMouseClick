@@ -201,13 +201,13 @@ fn hotkey_conflict_restores_the_previous_key_and_queues_an_error_notice() {
     };
 
     let _language = crate::test_support::english();
-    // F11 and F12 are common presets. If another program already owns either one, this test
+    // Occupy Home while the app starts on F11. If another program already owns Home, this test
     // cannot prove anything about conflict rollback, so skip it.
     let (ready_sender, ready) = std::sync::mpsc::channel();
     let (release_sender, release) = std::sync::mpsc::channel::<()>();
     let blocker = std::thread::spawn(move || {
         // SAFETY: registering a hotkey on this thread's queue has no pointer preconditions.
-        let registered = unsafe { RegisterHotKey(None, 0x233, MOD_NOREPEAT, 0x7B) };
+        let registered = unsafe { RegisterHotKey(None, 0x233, MOD_NOREPEAT, 0x24) };
         let _ = ready_sender.send(registered.is_ok());
         if registered.is_ok() {
             let _ = release.recv();
@@ -237,7 +237,7 @@ fn hotkey_conflict_restores_the_previous_key_and_queues_an_error_notice() {
     assert_eq!(app.hotkey_working, Some(Hotkey::F11));
     assert!(!app.hotkey_unavailable);
 
-    app.config.hotkey = Hotkey::F12;
+    app.config.hotkey = Hotkey::Home;
     app.sync_hotkey(waker);
 
     assert_eq!(app.config.hotkey, Hotkey::F11);
